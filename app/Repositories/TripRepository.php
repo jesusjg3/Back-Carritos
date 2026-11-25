@@ -48,8 +48,8 @@ class TripRepository
         }
 
         if ($stateName) {
-            $query->whereHas('state', function ($q) use ($stateName) {
-                $q->where('state_name', $stateName);
+            $query->whereHas('state', function ($stateQuery) use ($stateName) {
+                $stateQuery->where('state_name', $stateName);
             });
         }
 
@@ -97,8 +97,8 @@ class TripRepository
 
     public function getByPassenger(int $passengerId, int $perPage = 15)
     {
-        return Trip::whereHas('passengers', function($q) use ($passengerId) {
-            $q->where('users.id', $passengerId);
+        return Trip::whereHas('passengers', function ($passengerQuery) use ($passengerId) {
+            $passengerQuery->where('users.id', $passengerId);
         })->orderByDesc('created_at')->paginate($perPage);
     }
 
@@ -132,8 +132,12 @@ class TripRepository
         return null;
     }
 
-    public function findActiveTripsForRoute(string $destinationAddress, int $availableSeatsRequired = 1, ?int $excludePassengerId = null)
-    {
+    public function findActiveTripsForRoute(
+        string $destinationAddress,
+        int $availableSeatsRequired = 1,
+        ?int $excludePassengerId = null,
+        bool $lockForUpdate = false
+    ) {
         $query = Trip::select('trips.*')
             ->join('assignments', function ($join) {
                 $join->on('trips.driver_id', '=', 'assignments.user_id')
@@ -144,16 +148,19 @@ class TripRepository
             ->where('trips.destination_address', $destinationAddress)
             // Filtramos aquellos viajes donde el número de asientos ocupados más los que pide el nuevo no exceda la capacidad del vehículo
             ->whereRaw('COALESCE((SELECT SUM(passengers_count) FROM trip_passengers tp WHERE tp.trip_id = trips.id AND tp.status NOT IN (\'cancelled\', \'dropped_off\')), 0) + ? <= vehicles.capacity', [$availableSeatsRequired])
-            ->orderBy('trips.created_at', 'desc')
-            ->lockForUpdate();
+            ->orderBy('trips.created_at', 'desc');
 
         if ($excludePassengerId) {
-            $query->whereNotIn('trips.id', function($q) use ($excludePassengerId) {
-                $q->select('trip_id')
+            $query->whereNotIn('trips.id', function ($subQuery) use ($excludePassengerId) {
+                $subQuery->select('trip_id')
                   ->from('trip_passengers')
                   ->where('passenger_id', $excludePassengerId)
                   ->where('status', 'cancelled');
             });
+        }
+
+        if ($lockForUpdate) {
+            $query->lockForUpdate();
         }
 
         return $query->get();

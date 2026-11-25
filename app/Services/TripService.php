@@ -18,6 +18,8 @@ use App\Events\TripCancelled;
 use App\Events\PassengerBoarded;
 use App\Events\PassengerDroppedOff;
 use App\Events\PassengerCancelledTrip;
+use App\Events\PassengerJoinRequested;
+use App\Helpers\GeoHelper;
 use App\Jobs\SendPushNotificationJob;
 use Exception;
 
@@ -65,19 +67,19 @@ class TripService
                 'updated_at' => $trip->updated_at,
                 'state' => $trip->state ? ['state_name' => $trip->state->state_name] : null,
                 'driver' => $trip->driver ? ['name' => $trip->driver->name] : null,
-                'passengers' => $trip->passengers->map(function ($p) {
+                'passengers' => $trip->passengers->map(function ($passengerItem) {
                     return [
-                        'id' => $p->id,
-                        'name' => $p->name,
-                        'pivot' => ['status' => $p->pivot->status]
+                        'id' => $passengerItem->id,
+                        'name' => $passengerItem->name,
+                        'pivot' => ['status' => $passengerItem->pivot->status]
                     ];
                 })->toArray(),
-                'ratings' => $trip->ratings->map(function ($r) {
+                'ratings' => $trip->ratings->map(function ($ratingItem) {
                     return [
-                        'id' => $r->id,
-                        'rating' => $r->rating,
-                        'comment' => $r->comment,
-                        'emitter' => $r->emitter ? ['name' => $r->emitter->name] : null
+                        'id' => $ratingItem->id,
+                        'rating' => $ratingItem->rating,
+                        'comment' => $ratingItem->comment,
+                        'emitter' => $ratingItem->emitter ? ['name' => $ratingItem->emitter->name] : null
                     ];
                 })->toArray(),
             ];
@@ -95,68 +97,82 @@ class TripService
 
     public function requestTrip(array $data, User $user)
     {
-        return DB::transaction(function () use ($data, $user) {
+        if ($this->tripRepo->getCurrentActiveTripForUser($user->id)) {
+            throw new Exception('Ya tienes un viaje activo.', 409);
+        }
+
+        // Búsqueda y evaluación de compatibilidad de desvío con OSRM FUERA de la transacción.
+        // Se ejecuta la llamada HTTP externa antes del bloqueo transaccional de PostgreSQL
+        // para prevenir saturación del pool de conexiones ante latencia o fallos de red.
+        $activeTrips = $this->tripRepo->findActiveTripsForRoute(
+            $data['destination_address'],
+            $data['passengers_count'] ?? 1,
+            $user->id
+        );
+
+        $matchedTripId = null;
+        if ($activeTrips->isNotEmpty()) {
+            foreach ($activeTrips as $candidateTrip) {
+                $driverLocation = $this->tripRepo->getDriverLocation($candidateTrip->driver_id);
+
+                if ($driverLocation && isset($driverLocation['latitude'], $driverLocation['longitude'])) {
+                    $isValidDetour = GeoHelper::isDetourValid(
+                        (float) $driverLocation['latitude'],
+                        (float) $driverLocation['longitude'],
+                        (float) $data['origin_lat'],
+                        (float) $data['origin_lng'],
+                        (float) $candidateTrip->destination_lat,
+                        (float) $candidateTrip->destination_lng
+                    );
+
+                    if (!$isValidDetour) {
+                        continue;
+                    }
+                }
+
+                $matchedTripId = $candidateTrip->id;
+                break;
+            }
+        }
+
+        return DB::transaction(function () use ($data, $user, $matchedTripId) {
+            // Re-verificar bajo la transacción para evitar solicitudes concurrentes duplicadas
             if ($this->tripRepo->getCurrentActiveTripForUser($user->id)) {
                 throw new Exception('Ya tienes un viaje activo.', 409);
             }
-            
-            // Buscar viajes activos compartidos excluyendo donde el usuario ya fue rechazado
-            $activeTrips = $this->tripRepo->findActiveTripsForRoute($data['destination_address'], $data['passengers_count'] ?? 1, $user->id);
-            
-            if ($activeTrips->isNotEmpty()) {
-                foreach ($activeTrips as $trip) {
-                    $driverLocation = $this->tripRepo->getDriverLocation($trip->driver_id);
-                    
-                    if ($driverLocation && isset($driverLocation['latitude']) && isset($driverLocation['longitude'])) {
-                        // Validar con OSRM si el desvío es aceptable
-                        $isValidDetour = \App\Helpers\GeoHelper::isDetourValid(
-                            $driverLocation['latitude'],
-                            $driverLocation['longitude'],
-                            $data['origin_lat'],
-                            $data['origin_lng'],
-                            $trip->destination_lat,
-                            $trip->destination_lng
-                        );
 
-                        if (!$isValidDetour) {
-                            continue; // Ignorar este viaje y probar con el siguiente
-                        }
-                    }
-
-                    // Verificar si el usuario ya está en este viaje
-                    $existingPassenger = $this->tripRepo->getPassengerInTrip($trip->id, $user->id);
-
-                    $pickupData = [
-                        'pickup_lat' => $data['origin_lat'] ?? null,
-                        'pickup_lng' => $data['origin_lng'] ?? null,
-                        'pickup_address' => $data['origin_address'] ?? null,
-                        'passengers_count' => $data['passengers_count'] ?? 1,
-                    ];
-
-                    if (!$existingPassenger) {
-                        $this->tripRepo->addPassengerToTrip($trip->id, $user->id, 'requested', $pickupData);
-                    } else if ($existingPassenger->status === 'cancelled') {
-                        $this->tripRepo->updatePassengerStatus($trip->id, $user->id, 'requested', $pickupData);
-                    }
-                    
-                    $trip->load(['passengers', 'driver', 'state']);
-                    
-                    broadcast(new \App\Events\PassengerJoinRequested($trip, $user, $data));
-                    return $this->formatTripResponse($trip);
-                }
-            }
-
-            // Crear uno nuevo si no hay compatibles
-            $trip = $this->tripRepo->create(array_merge($data, [
-                'state_id' => State::REQUESTED,
-            ]));
-            
             $pickupData = [
                 'pickup_lat' => $data['origin_lat'] ?? null,
                 'pickup_lng' => $data['origin_lng'] ?? null,
                 'pickup_address' => $data['origin_address'] ?? null,
                 'passengers_count' => $data['passengers_count'] ?? 1,
             ];
+
+            if ($matchedTripId !== null) {
+                $trip = $this->tripRepo->findLocked($matchedTripId);
+
+                // Confirmar que el viaje sigue en curso antes de agregarse
+                if ($trip->state_id === State::STARTED) {
+                    $existingPassenger = $this->tripRepo->getPassengerInTrip($trip->id, $user->id);
+
+                    if (!$existingPassenger) {
+                        $this->tripRepo->addPassengerToTrip($trip->id, $user->id, 'requested', $pickupData);
+                    } elseif ($existingPassenger->status === 'cancelled') {
+                        $this->tripRepo->updatePassengerStatus($trip->id, $user->id, 'requested', $pickupData);
+                    }
+
+                    $trip->load(['passengers', 'driver', 'state']);
+
+                    broadcast(new PassengerJoinRequested($trip, $user, $data));
+                    return $this->formatTripResponse($trip);
+                }
+            }
+
+            // Crear un nuevo viaje si no hubo viaje compatible o si el encontrado ya no está disponible
+            $trip = $this->tripRepo->create(array_merge($data, [
+                'state_id' => State::REQUESTED,
+            ]));
+
             $this->tripRepo->addPassengerToTrip($trip->id, $user->id, 'requested', $pickupData);
 
             $trip->load(['passengers', 'driver', 'state']);
@@ -206,9 +222,9 @@ class TripService
             broadcast(new TripAccepted($trip));
 
             // Notify passengers
-            foreach ($trip->passengers as $p) {
+            foreach ($trip->passengers as $passengerItem) {
                 SendPushNotificationJob::dispatch(
-                    $p->id,
+                    $passengerItem->id,
                     "Viaje Aceptado",
                     "El conductor {$driver->name} ha aceptado tu viaje."
                 );
@@ -303,9 +319,9 @@ class TripService
             broadcast(new TripStarted($trip));
 
             // Notify passengers
-            foreach ($trip->passengers as $p) {
+            foreach ($trip->passengers as $passengerItem) {
                 SendPushNotificationJob::dispatch(
-                    $p->id,
+                    $passengerItem->id,
                     "Viaje Iniciado",
                     "El conductor ha iniciado la ruta hacia el destino."
                 );
@@ -480,10 +496,10 @@ class TripService
             $trip->load(['passengers', 'driver', 'state']);
             broadcast(new TripFinished($trip));
 
-            foreach ($trip->passengers as $p) {
-                if ($p->pivot && $p->pivot->status === TripPassenger::STATUS_DROPPED_OFF) {
+            foreach ($trip->passengers as $passengerItem) {
+                if ($passengerItem->pivot && $passengerItem->pivot->status === TripPassenger::STATUS_DROPPED_OFF) {
                     SendPushNotificationJob::dispatch(
-                        $p->id,
+                        $passengerItem->id,
                         "Viaje Finalizado",
                         "Has llegado a tu destino. ¡Gracias por usar Carritos!"
                     );
@@ -551,11 +567,11 @@ class TripService
                 ]);
 
                 $autoRetryIds = [];
-                foreach ($trip->passengers as $p) {
-                    $status = $p->pivot->status ?? 'cancelled';
+                foreach ($trip->passengers as $passengerItem) {
+                    $status = $passengerItem->pivot->status ?? 'cancelled';
                     if (in_array($status, ['requested', 'accepted'])) {
-                        $autoRetryIds[] = $p->id;
-                        broadcast(new PassengerCancelledTrip($trip, $p->id, 'auto_retry'));
+                        $autoRetryIds[] = $passengerItem->id;
+                        broadcast(new PassengerCancelledTrip($trip, $passengerItem->id, 'auto_retry'));
                     }
                 }
 
@@ -573,9 +589,9 @@ class TripService
                     "Un pasajero ha cancelado su solicitud."
                 );
             } else if ($roleName === 'conductor') {
-                foreach ($trip->passengers as $p) {
+                foreach ($trip->passengers as $passengerItem) {
                     SendPushNotificationJob::dispatch(
-                        $p->id,
+                        $passengerItem->id,
                         "Viaje Cancelado",
                         "El conductor ha cancelado el viaje."
                     );

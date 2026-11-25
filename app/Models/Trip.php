@@ -21,6 +21,23 @@ class Trip extends Model
         'cancel_reason',
     ];
 
+    /**
+     * Define las transformaciones de atributos para garantizar tipos de datos precisos.
+     *
+     * @return array<string, string>
+     */
+    protected function casts(): array
+    {
+        return [
+            'origin_lat' => 'float',
+            'origin_lng' => 'float',
+            'destination_lat' => 'float',
+            'destination_lng' => 'float',
+            'distance' => 'float',
+            'passengers_count' => 'integer',
+        ];
+    }
+
     public function passengers()
     {
         return $this->belongsToMany(User::class, 'trip_passengers', 'trip_id', 'passenger_id')
@@ -54,6 +71,3 @@ class Trip extends Model
         return $this->hasMany(TripRating::class);
     }
 }
-
-
-
