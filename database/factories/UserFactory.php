@@ -30,6 +30,9 @@ class UserFactory extends Factory
             'password' => static::$password ??= Hash::make('password'),
             'remember_token' => Str::random(10),
             'rol_id' => \App\Models\Rol::inRandomOrder()->first()->id ?? 1,
+            // The DB default is not copied onto the in-memory model, so actingAs() would see is_active as null
+            // and CheckActiveUser would answer 403.
+            'is_active' => true,
         ];
     }
 

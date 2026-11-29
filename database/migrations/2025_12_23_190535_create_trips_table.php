@@ -10,8 +10,9 @@ return new class extends Migration {
     {
         Schema::create('trips', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('driver_id')->nullable()->constrained('users')->cascadeOnDelete();
-            $table->foreignId('state_id')->constrained('states')->cascadeOnDelete();
+            // Restrict instead of cascade: deleting a driver or a state must never wipe trip history.
+            $table->foreignId('driver_id')->nullable()->constrained('users')->restrictOnDelete();
+            $table->foreignId('state_id')->constrained('states')->restrictOnDelete();
             $table->decimal('origin_lat', 10, 8);
             $table->decimal('origin_lng', 11, 8);
             $table->string('origin_address')->nullable();
@@ -30,6 +31,7 @@ return new class extends Migration {
             
             $table->index('state_id');
             $table->index('driver_id');
+            $table->index(['driver_id', 'state_id']);
             $table->index('created_at');
         });
     }

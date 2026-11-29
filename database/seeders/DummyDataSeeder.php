@@ -99,16 +99,10 @@ class DummyDataSeeder extends Seeder
             $driver = $drivers[array_rand($drivers)];
 
             // Definir estado
-            // 65 terminados, 10 cancelados, 3 iniciados, 2 solicitados
-            if ($index <= 65) {
-                $stateId = 3; // TERMINADO
-            } elseif ($index <= 75) {
-                $stateId = 5; // CANCELADO
-            } elseif ($index <= 78) {
-                $stateId = 4; // INICIADO
-            } else {
-                $stateId = 1; // SOLICITADO
-            }
+            // Only finished history: a seeded live trip (INICIADO/SOLICITADO) blocks its random passenger and
+            // driver from testing, and an old SOLICITADO one is picked up by the expiry command.
+            // 65 terminados, 15 cancelados
+            $stateId = $index <= 65 ? 3 : 5; // 3 TERMINADO, 5 CANCELADO
 
             // Seleccionar origen y destino aleatorio
             $orig = $destinations->random();

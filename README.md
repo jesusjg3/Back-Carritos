@@ -1,6 +1,6 @@
 # Back-Carritos — API REST & WebSockets Engine
 
-Núcleo backend del sistema de transporte universitario. Desarrollado con **Laravel 12**, **PHP 8.2+**, **PostgreSQL 15**, **Redis 7**, **Laravel Reverb** (servidor de WebSockets de alto rendimiento) e integración con el motor de rutas **OSRM**.
+Núcleo backend del sistema de transporte universitario. Desarrollado con **Laravel 12**, **PHP 8.2+**, **PostgreSQL 15**, **Redis 7**, **Laravel Reverb** (servidor de WebSockets) e integración con el motor de rutas **OSRM**.
 
 ---
 
@@ -76,7 +76,7 @@ Garantizan la reactividad del sistema ante mutaciones en las entidades críticas
 
 ## 🔴 Configuración de Redis y Casos de Uso
 
-Redis 7 se utiliza como memoria intermedia de ultra baja latencia y broker de mensajería:
+Redis 7 se utiliza como caché en memoria y broker de mensajería:
 
 ```mermaid
 flowchart LR
@@ -145,7 +145,7 @@ Laravel Reverb proporciona comunicación bidireccional instantánea sin necesida
 | **`DB_CONNECTION`** | `pgsql` | Driver de base de datos relacional. |
 | **`DB_HOST`** / **`DB_PORT`** | `127.0.0.1` / `5432` | Host y puerto de PostgreSQL. |
 | **`DB_DATABASE`** | `carritos` | Nombre de la base de datos. |
-| **`CACHE_STORE`** | `redis` (o `database`) | Almacén de cache (usar `redis` para alto rendimiento). |
+| **`CACHE_STORE`** | `redis` (o `database`) | Almacén de cache (el proyecto asume `redis`). |
 | **`QUEUE_CONNECTION`** | `redis` (o `database`) | Manejador de colas para jobs asíncronos. |
 | **`SESSION_DRIVER`** | `redis` (o `database`) | Driver para almacenamiento de sesiones. |
 | **`REDIS_CLIENT`** | `phpredis` | Extensión de PHP para conectar con Redis. |
@@ -216,7 +216,23 @@ php artisan reverb:start --host=0.0.0.0 --port=8080
 
 # Terminal 3: Procesador de Colas
 php artisan queue:work --queue=default --tries=3
+
+# Terminal 4: Programador de tareas (OBLIGATORIO: sin él las solicitudes nunca expiran)
+php artisan schedule:work
 ```
+
+Con Docker, los servicios `queue`, `scheduler` y `reverb` de `docker-compose.yml` ya hacen lo anterior.
+
+> **Requisito:** `php artisan schedule:work` (o el servicio `scheduler` de Docker) es **obligatorio** para que las solicitudes de viaje expiren: es quien ejecuta `trips:cancel-expired` cada minuto.
+
+### Acceso, sesiones revocadas y solicitudes expiradas
+
+- **Una sola regla de acceso** (`DriverAccessService`): la usan el login y el middleware `driver_access` de las rutas `role:conductor`. El login además exige estar dentro del horario (o tener un evento activo); por petición solo se validan las banderas (usuario, asignación, horario activo, vehículo no inactivo) para no expulsar a un conductor en pleno viaje.
+- **Códigos de error 403** `{ error, message, code }`: `ACCOUNT_INACTIVE` (cuenta desactivada) y `ASSIGNMENT_INACTIVE` (sin asignación activa, horario o vehículo inactivo). Los clientes los tratan como un 401: limpian la sesión y vuelven al login.
+- **`SessionRevoked`** (broadcast `.SessionRevoked`, canal privado `user.{id}`, payload `{ code, message }`): se emite al desactivar o eliminar un usuario (cualquier rol), desactivar o eliminar una asignación, desactivar un horario, inactivar un vehículo, o desactivar/eliminar/recortar un evento del que dependía el conductor. Los conductores con viaje ACCEPTED/STARTED se omiten en los efectos masivos. Desactivar un usuario o asignación con viaje en curso responde 409 «No se puede desactivar: tiene un viaje en curso.».
+- **`NewTripRequest`** ya no va al canal compartido `drivers`: se envía a `driver.{id}` de cada conductor elegible (activo, en línea, libre, vehículo disponible y fuera de un evento activo). Aceptar un viaje con el vehículo en un evento activo responde 409.
+- **Estado `EXPIRADO` (id 6, `State::EXPIRED`)**: tras `State::MAX_REQUEST_ATTEMPTS` (3) solicitudes sin conductor, el comando `trips:cancel-expired` deja el viaje en `EXPIRADO`, emite `TripExpired` (canal `passenger.{id}`, payload `{ trip_id, message }`) y envía el push «Solicitud expirada». Antes del límite reintenta (cancela y recrea). Tras actualizar el código ejecuta `php artisan db:seed --class=StateSeeder` (o `migrate:fresh --seed`) para crear el estado.
+La imagen no carga datos de demostración: ejecuta `php artisan db:seed` solo en desarrollo.
 
 ---
 
@@ -231,3 +247,17 @@ php artisan test
 # Ejecutar pruebas críticas de seguridad y ciclo de viaje
 php artisan test --filter="AuthApiTest|TripLifecycleTest|TripRatingServiceTest"
 ```
+
+Las pruebas de feature usan PostgreSQL (los reportes usan `ilike`, `::numeric` y `EXTRACT`) y `RefreshDatabase`.
+Antes de correrlas, crea una base **vacía** para pruebas (por defecto `carritos_test`):
+
+```bash
+createdb -h 127.0.0.1 -U postgres carritos_test   # o: CREATE DATABASE carritos_test;
+```
+
+- El nombre se cambia con `DB_DATABASE_TESTING` en tu `.env` (o por comando: `DB_DATABASE_TESTING=mi_test php artisan test`).
+- Host, puerto y credenciales salen de las variables `DB_*` de tu `.env`; la base de desarrollo no se toca.
+- `RefreshDatabase` borra todas las tablas de esa base en cada corrida. Por eso las pruebas se niegan a correr
+  si el nombre no contiene `test`.
+- Redis, Reverb y OSRM no hacen falta: las pruebas usan caché en memoria, cola síncrona y broadcast desactivado.
+- Para correr solo las pruebas sin base de datos (con mocks): `php artisan test --testsuite=Unit`.

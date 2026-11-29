@@ -30,7 +30,6 @@ RUN chown -R www-data:www-data /var/www
 # Expose the application port
 EXPOSE 8000
 
-# Default command: run migrations, seed demo data and start the built‑in server
+# Seeding is a manual dev step: seeded accounts have known passwords and must never ship in an image.
 CMD php artisan migrate --force && \
-    php artisan db:seed --class=DummyDataSeeder && \
     php artisan serve --host=0.0.0.0 --port=8000

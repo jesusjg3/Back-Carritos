@@ -4,6 +4,7 @@ namespace Database\Seeders;
 
 use App\Models\State;
 use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\DB;
 
 class StateSeeder extends Seeder
 {
@@ -17,6 +18,12 @@ class StateSeeder extends Seeder
         State::firstOrCreate(['id' => 3], ['state_name' => 'TERMINADO']);
         State::firstOrCreate(['id' => 4], ['state_name' => 'INICIADO']);
         State::firstOrCreate(['id' => 5], ['state_name' => 'CANCELADO']);
+        State::firstOrCreate(['id' => 6], ['state_name' => 'EXPIRADO']);
+
+        // Explicit ids do not advance the Postgres sequence: the next State::create() would collide with id 1.
+        if (DB::getDriverName() === 'pgsql') {
+            DB::statement("SELECT setval(pg_get_serial_sequence('states', 'id'), (SELECT MAX(id) FROM states))");
+        }
     }
 }
 
