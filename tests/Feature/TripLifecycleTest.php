@@ -2,11 +2,11 @@
 
 namespace Tests\Feature;
 
-use Tests\TestCase;
-use App\Models\User;
-use App\Models\Trip;
+use App\Jobs\SendPushNotificationJob;
 use App\Models\State;
-use Illuminate\Support\Facades\Hash;
+use App\Models\Trip;
+use Illuminate\Support\Facades\Bus;
+use Tests\DatabaseTestCase;
 
 /**
  * Comprehensive feature tests for the trip lifecycle.
@@ -16,19 +16,12 @@ use Illuminate\Support\Facades\Hash;
  * regressions when new features modify the request validation or state
  * transitions.
  */
-class TripLifecycleTest extends TestCase
+class TripLifecycleTest extends DatabaseTestCase
 {
-    /**
-     * Helper to create a user and assign a role.
-     */
-    private function createUserWithRole(string $roleName): User
+    protected function setUp(): void
     {
-        $user = User::factory()->create([
-            'email'    => "{$roleName}@example.com",
-            'password' => Hash::make('password'),
-        ]);
-        $user->assignRole($roleName);
-        return $user;
+        parent::setUp();
+        Bus::fake([SendPushNotificationJob::class]);
     }
 
     /**
@@ -61,7 +54,7 @@ class TripLifecycleTest extends TestCase
                          ->postJson('/api/trips/request', $payload);
 
         $response->assertStatus(201)
-                 ->assertJsonStructure(['id', 'state', 'origin', 'destination']);
+                 ->assertJsonStructure(['id', 'state_id', 'state', 'origin_lat', 'destination_lat', 'passengers']);
     }
 
     /**
@@ -130,10 +123,10 @@ class TripLifecycleTest extends TestCase
      */
     public function test_driver_can_start_accepted_trip(): void
     {
-        $driver = $this->createUserWithRole('conductor');
+        $driver = $this->createOperatingDriver();
 
         $trip = Trip::factory()->create([
-            'state'     => State::ACCEPTED,
+            'state_id'  => State::ACCEPTED,
             'driver_id' => $driver->id,
         ]);
 
@@ -141,7 +134,7 @@ class TripLifecycleTest extends TestCase
                          ->postJson("/api/trips/{$trip->id}/start", []);
 
         $response->assertStatus(200)
-                 ->assertJsonFragment(['state' => State::STARTED]);
+                 ->assertJsonFragment(['state_id' => State::STARTED]);
     }
 
     /**
@@ -153,7 +146,7 @@ class TripLifecycleTest extends TestCase
         $driver    = $this->createUserWithRole('conductor');
 
         $trip = Trip::factory()->create([
-            'state'     => State::ACCEPTED,
+            'state_id'  => State::ACCEPTED,
             'driver_id' => $driver->id,
         ]);
 
@@ -163,4 +156,3 @@ class TripLifecycleTest extends TestCase
         $response->assertStatus(403);
     }
 }
-?>

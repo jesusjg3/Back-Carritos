@@ -2,9 +2,8 @@
 
 namespace Tests\Feature;
 
-use Tests\TestCase;
+use Tests\DatabaseTestCase;
 use Illuminate\Support\Facades\Hash;
-use App\Models\User;
 
 /**
  * Tests that the authentication API returns a valid JWT and appropriate HTTP status.
@@ -13,7 +12,7 @@ use App\Models\User;
  * resource is accessed. This prevents downstream failures when other tests
  * assume a token is available.
  */
-class AuthApiTest extends TestCase
+class AuthApiTest extends DatabaseTestCase
 {
     /**
      * Ensure a user can log in and receives a JWT.
@@ -22,7 +21,7 @@ class AuthApiTest extends TestCase
     {
         // Arrange: create a user with known credentials.
         $plainPassword = 'Secret123!';
-        $user = User::factory()->create([
+        $user = $this->createUserWithRole('pasajero', [
             'email'    => 'tester@example.com',
             'password' => Hash::make($plainPassword),
         ]);
@@ -48,7 +47,7 @@ class AuthApiTest extends TestCase
     public function test_refresh_endpoint_returns_new_jwt(): void
     {
         // Arrange: authenticate a user and obtain a token.
-        $user = User::factory()->create();
+        $user = $this->createUserWithRole('pasajero');
         $initialToken = $this->json('POST', '/api/login', [
             'email'    => $user->email,
             'password' => 'password', // factory default password
@@ -65,4 +64,3 @@ class AuthApiTest extends TestCase
         $this->assertNotEquals($initialToken, $newToken);
     }
 }
-?>

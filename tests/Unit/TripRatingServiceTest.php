@@ -37,6 +37,7 @@ class TripRatingServiceTest extends TestCase
         $tripRepository->shouldReceive('find')->once()->with(99)->andReturn($trip);
 
         $ratingRepository = Mockery::mock(TripRatingRepository::class);
+        $ratingRepository->shouldReceive('existsFor')->twice()->andReturn(false);
         $createdRatingId = 0;
         $ratingRepository->shouldReceive('create')
             ->twice()
