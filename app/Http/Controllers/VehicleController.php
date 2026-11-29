@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Support\PaginationLimit;
 use App\Http\Requests\StoreVehicleRequest;
 use App\Http\Requests\UpdateVehicleRequest;
 use App\Services\VehicleService;
@@ -25,7 +26,7 @@ class VehicleController extends Controller
     {
         $search = $request->input('search');
         $status = $request->input('status');
-        $perPage = $request->input('per_page', 10);
+        $perPage = PaginationLimit::fromRequest($request);
 
         $vehicles = $this->vehicleService->getAllVehicles($search, $status, $perPage);
 

@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Support\PaginationLimit;
 use App\Http\Requests\StoreComplaintRequest;
 use App\Http\Requests\UpdateComplaintStatusRequest;
 use App\Services\ComplaintService;
@@ -23,7 +24,7 @@ class ComplaintController extends Controller
     public function index(Request $request): JsonResponse
     {
         $search = $request->query('search');
-        $perPage = $request->query('per_page', 10);
+        $perPage = PaginationLimit::fromRequest($request);
         $status = $request->query('status');
         $complaints = $this->complaintService->getAllComplaints($search, $perPage, $status);
         return response()->json($complaints, 200);

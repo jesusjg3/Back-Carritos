@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Support\PaginationLimit;
 use App\Http\Requests\StoreEventRequest;
 use App\Http\Requests\UpdateEventRequest;
 use App\Services\EventService;
@@ -23,7 +24,7 @@ class EventController extends Controller
     {
         $search = $request->input('search');
         $status = $request->input('status');
-        $itemsPerPage = $request->query('per_page', 15);
+        $itemsPerPage = PaginationLimit::fromRequest($request, 15);
         $events = $this->eventService->getAllEvents($search, $itemsPerPage, $status);
         return response()->json($events, 200);
     }

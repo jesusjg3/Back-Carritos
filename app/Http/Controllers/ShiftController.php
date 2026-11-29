@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Support\PaginationLimit;
 use App\Http\Requests\StoreShiftRequest;
 use App\Http\Requests\UpdateShiftRequest;
 use App\Services\ShiftService;
@@ -22,7 +23,7 @@ class ShiftController extends Controller
     public function index(Request $request): JsonResponse
     {
         $search = $request->query('search');
-        $perPage = $request->query('per_page', 10);
+        $perPage = PaginationLimit::fromRequest($request);
         $status = $request->query('status');
 
         $shifts = $this->shiftService->getAllShifts($search, $perPage, $status);

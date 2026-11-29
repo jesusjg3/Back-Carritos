@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Support\PaginationLimit;
 use App\Models\AuditLog;
 use App\Services\AssignmentService;
 use Illuminate\Http\JsonResponse;
@@ -17,7 +18,7 @@ class AssignmentController extends Controller
     public function index(Request $request): JsonResponse
     {
         $search = $request->query('search');
-        $perPage = (int) $request->query('per_page', 10);
+        $perPage = PaginationLimit::fromRequest($request);
         $status = $request->query('status');
 
         $assignments = $this->assignmentService->getAllAssignments($search, $perPage, $status);
