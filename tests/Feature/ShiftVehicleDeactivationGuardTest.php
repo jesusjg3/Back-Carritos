@@ -64,6 +64,17 @@ class ShiftVehicleDeactivationGuardTest extends DatabaseTestCase
         app(VehicleService::class)->updateVehicle($vehicleId, ['status' => 'inactive']);
     }
 
+    public function test_a_driver_with_a_deactivated_shift_can_still_go_offline_but_not_send_locations(): void
+    {
+        $driver = $this->createOperatingDriver();
+        $shiftId = Assignment::where('user_id', $driver->id)->value('shift_id');
+        app(ShiftService::class)->toggleStatus($shiftId);
+
+        $this->actingAs($driver, 'api')->postJson('/api/driver/offline')->assertOk();
+        $this->actingAs($driver, 'api')->postJson('/api/driver/location', ['latitude' => -0.95, 'longitude' => -80.74])
+            ->assertStatus(403)->assertJsonPath('code', 'ASSIGNMENT_INACTIVE');
+    }
+
     public function test_shift_without_drivers_on_trips_still_deactivates(): void
     {
         $driver = $this->createOperatingDriver();

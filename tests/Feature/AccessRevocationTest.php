@@ -19,7 +19,9 @@ use Tests\DatabaseTestCase;
 
 class AccessRevocationTest extends DatabaseTestCase
 {
-    private const DRIVER_PROBE_ROUTE = '/api/driver/offline';
+    // Any route behind driver_access works as a probe; /driver/offline is deliberately outside it.
+    private const DRIVER_PROBE_ROUTE = '/api/driver/location';
+    private const DRIVER_PROBE_PAYLOAD = ['latitude' => -0.9525, 'longitude' => -80.7450];
     private const ADMIN_ACTING_ID = 999;
 
     private function outsideShiftWindow(): array
@@ -55,7 +57,7 @@ class AccessRevocationTest extends DatabaseTestCase
             $driver = $createDriver();
 
             $loginResponse = $this->postJson('/api/login', ['email' => $driver->email, 'password' => 'password']);
-            $requestResponse = $this->actingAs($driver, 'api')->postJson(self::DRIVER_PROBE_ROUTE);
+            $requestResponse = $this->actingAs($driver, 'api')->postJson(self::DRIVER_PROBE_ROUTE, self::DRIVER_PROBE_PAYLOAD);
 
             $loginResponse->assertStatus(401);
             $requestResponse->assertStatus(403)->assertJson([
@@ -72,14 +74,14 @@ class AccessRevocationTest extends DatabaseTestCase
         $driver = $this->createOperatingDriver([], $this->outsideShiftWindow());
 
         $this->postJson('/api/login', ['email' => $driver->email, 'password' => 'password'])->assertStatus(401);
-        $this->actingAs($driver, 'api')->postJson(self::DRIVER_PROBE_ROUTE)->assertOk();
+        $this->actingAs($driver, 'api')->postJson(self::DRIVER_PROBE_ROUTE, self::DRIVER_PROBE_PAYLOAD)->assertOk();
     }
 
     public function test_inactive_account_gets_403_with_account_code(): void
     {
         $driver = $this->createOperatingDriver(['is_active' => false]);
 
-        $this->actingAs($driver, 'api')->postJson(self::DRIVER_PROBE_ROUTE)
+        $this->actingAs($driver, 'api')->postJson(self::DRIVER_PROBE_ROUTE, self::DRIVER_PROBE_PAYLOAD)
             ->assertStatus(403)
             ->assertJson(['code' => DriverAccessService::CODE_ACCOUNT_INACTIVE]);
     }
@@ -164,10 +166,10 @@ class AccessRevocationTest extends DatabaseTestCase
     public function test_cache_of_the_access_check_is_forgotten_when_data_changes(): void
     {
         $driver = $this->createOperatingDriver();
-        $this->actingAs($driver, 'api')->postJson(self::DRIVER_PROBE_ROUTE)->assertOk();
+        $this->actingAs($driver, 'api')->postJson(self::DRIVER_PROBE_ROUTE, self::DRIVER_PROBE_PAYLOAD)->assertOk();
 
         app(AssignmentService::class)->toggleStatus($driver->assignment->id);
 
-        $this->actingAs($driver, 'api')->postJson(self::DRIVER_PROBE_ROUTE)->assertStatus(403);
+        $this->actingAs($driver, 'api')->postJson(self::DRIVER_PROBE_ROUTE, self::DRIVER_PROBE_PAYLOAD)->assertStatus(403);
     }
 }

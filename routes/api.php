@@ -166,9 +166,11 @@ Route::middleware('auth:api')->group(function () {
 
         Route::middleware(['role:conductor', 'driver_access'])->group(function () {
             Route::post('/driver/location', [DriverLocationController::class, 'updateDriverLocation']);
-            Route::post('/driver/offline', [DriverLocationController::class, 'setDriverOffline']);
             Route::post('/driver/request-disconnect', [DriverLocationController::class, 'requestDisconnect']);
         });
+        // Going offline must always be possible, even right after the driver's assignment, shift or vehicle was
+        // deactivated: it is the app's last call when a session is revoked, and refusing it only produces errors.
+        Route::post('/driver/offline', [DriverLocationController::class, 'setDriverOffline'])->middleware('role:conductor');
         Route::middleware('role:pasajero')->group(function () {
             Route::get('/drivers/nearby', [DriverLocationController::class, 'getNearbyDrivers']);
         });
