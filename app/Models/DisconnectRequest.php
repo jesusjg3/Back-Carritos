@@ -10,6 +10,9 @@ class DisconnectRequest extends Model
 {
     use HasFactory;
 
+    /** Cache list of driver ids whose disconnection an admin approved; the dashboard marks them "Desconexión Aprobada". */
+    public const APPROVED_IDS_CACHE_KEY = 'driver.disconnect.approved_ids';
+
     protected $fillable = [
         'driver_id',
         'reason',

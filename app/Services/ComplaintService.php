@@ -2,15 +2,16 @@
 
 namespace App\Services;
 
+use App\Exceptions\DomainException;
 use App\Repositories\ComplaintRepository;
+use App\Repositories\TripRepository;
 
 class ComplaintService
 {
-    protected ComplaintRepository $complaintRepo;
-
-    public function __construct(ComplaintRepository $complaintRepo)
-    {
-        $this->complaintRepo = $complaintRepo;
+    public function __construct(
+        protected ComplaintRepository $complaintRepo,
+        protected TripRepository $tripRepo
+    ) {
     }
 
     public function getAllComplaints($search = null, $perPage = 10, $status = null)
@@ -25,6 +26,10 @@ class ComplaintService
 
     public function createComplaint(array $data, int $userId)
     {
+        if (!empty($data['trip_id']) && !$this->tripRepo->userTookPartInTrip($data['trip_id'], $userId)) {
+            throw new DomainException('Solo puedes reportar viajes en los que participaste.', DomainException::FORBIDDEN);
+        }
+
         $data['user_id'] = $userId;
         $data['status'] = 'pending';
         return $this->complaintRepo->create($data);

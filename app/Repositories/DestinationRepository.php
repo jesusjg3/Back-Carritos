@@ -63,6 +63,11 @@ class DestinationRepository
         return Destination::withTrashed()->findOrFail($id);
     }
 
+    public function findActive(int $id)
+    {
+        return Destination::where('is_active', true)->findOrFail($id);
+    }
+
     public function create(array $data)
     {
         return Destination::create($data);

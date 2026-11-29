@@ -17,85 +17,123 @@ use Throwable;
 
 class LocationService
 {
-    private const ACTIVE_DRIVER_IDS_KEY = 'drivers.live.ids';
+    public const ACTIVE_EVENT_VEHICLES_CACHE_KEY = 'active_event_vehicles';
+    private const ACTIVE_EVENT_VEHICLES_TTL_SECONDS = 60;
+    private const VEHICLE_STATUS_MAINTENANCE = 'maintenance';
+    private const ACTIVE_DRIVER_IDS_KEY = 'drivers.active_assignment_ids';
+    private const ACTIVE_DRIVER_IDS_TTL_SECONDS = 10;
+    private const ASSIGNMENT_CACHE_TTL_SECONDS = 5;
     private const CACHE_TTL_MINUTES = 30;
 
     protected EventRepository $eventRepo;
     protected TripRepository $tripRepo;
     protected DisconnectRequestRepository $disconnectRequestRepository;
     protected AssignmentRepository $assignmentRepository;
+    protected DriverAccessService $driverAccess;
 
     public function __construct(
         EventRepository $eventRepo,
         TripRepository $tripRepo,
         DisconnectRequestRepository $disconnectRequestRepository,
-        AssignmentRepository $assignmentRepository
+        AssignmentRepository $assignmentRepository,
+        DriverAccessService $driverAccess
     ) {
+        $this->driverAccess = $driverAccess;
         $this->eventRepo = $eventRepo;
         $this->tripRepo = $tripRepo;
         $this->disconnectRequestRepository = $disconnectRequestRepository;
         $this->assignmentRepository = $assignmentRepository;
     }
 
-    /**
-     * Calcula la distancia en kilómetros delegando en GeoHelper (principio DRY).
-     */
-    public function calculateDistanceKm(
-        float $originLatitude,
-        float $originLongitude,
-        float $destinationLatitude,
-        float $destinationLongitude
-    ): float {
-        return GeoHelper::calculateDistanceKm(
-            $originLatitude,
-            $originLongitude,
-            $destinationLatitude,
-            $destinationLongitude
+    public function getActiveEventVehicleIds(): array
+    {
+        return Cache::remember(
+            self::ACTIVE_EVENT_VEHICLES_CACHE_KEY,
+            self::ACTIVE_EVENT_VEHICLES_TTL_SECONDS,
+            fn () => $this->eventRepo->getActiveEventVehicleIds()
         );
     }
 
-    public function getActiveEventVehicleIds(): array
+    public static function forgetActiveEventVehicleIds(): void
     {
-        return Cache::remember('active_event_vehicles', 60, function () {
-            return $this->eventRepo->getActiveEventVehicleIds();
-        });
+        Cache::forget(self::ACTIVE_EVENT_VEHICLES_CACHE_KEY);
     }
 
-    public function getDriverLocationKey(int $driverId): string
+    public function isVehicleInActiveEvent(?int $vehicleId): bool
+    {
+        return $vehicleId !== null && in_array($vehicleId, $this->getActiveEventVehicleIds(), true);
+    }
+
+    /**
+     * Drivers that may receive a new trip request: online, free, allowed to operate, vehicle
+     * available and not reserved for an event.
+     */
+    public function getEligibleDriverIds(): array
+    {
+        $freeOnlineDriverIds = array_diff($this->getOnlineDriverIds(), $this->tripRepo->getBusyDriverIds());
+        if (empty($freeOnlineDriverIds)) {
+            return [];
+        }
+
+        $eligibleDriverIds = [];
+        foreach ($this->assignmentRepository->getActiveAssignmentsForUsers($freeOnlineDriverIds) as $assignment) {
+            $driver = $assignment->user;
+            $vehicle = $assignment->vehicle;
+
+            if (!$driver || $this->driverAccess->denialFor($driver, $assignment, false)) {
+                continue;
+            }
+            if ($vehicle && ($vehicle->status === self::VEHICLE_STATUS_MAINTENANCE || $this->isVehicleInActiveEvent($vehicle->id))) {
+                continue;
+            }
+            $eligibleDriverIds[] = $driver->id;
+        }
+
+        return $eligibleDriverIds;
+    }
+
+    private function getOnlineDriverIds(): array
+    {
+        $candidateIds = $this->getActiveDriverIds();
+        $onlineKeys = array_map(fn (int $driverId) => self::getDriverOnlineKey($driverId), $candidateIds);
+        $onlineFlags = Cache::many($onlineKeys);
+
+        return array_values(array_filter(
+            $candidateIds,
+            fn (int $driverId) => (bool) ($onlineFlags[self::getDriverOnlineKey($driverId)] ?? false)
+        ));
+    }
+
+    public static function getDriverLocationKey(int $driverId): string
     {
         return "driver.location.{$driverId}";
     }
 
-    public function getDriverOnlineKey(int $driverId): string
+    public static function getDriverOnlineKey(int $driverId): string
     {
         return "driver.online.{$driverId}";
     }
 
+    /**
+     * Drivers allowed to be online come from the DB (active assignments), not from a cached list that
+     * concurrent pings would overwrite. Offline drivers are skipped because their location key expires.
+     */
     public function getActiveDriverIds(): array
     {
-        return Cache::get(self::ACTIVE_DRIVER_IDS_KEY, []);
+        return Cache::remember(
+            self::ACTIVE_DRIVER_IDS_KEY,
+            self::ACTIVE_DRIVER_IDS_TTL_SECONDS,
+            fn () => $this->assignmentRepository->getActiveDriverIds()
+        );
     }
 
-    public function rememberDriverId(int $driverId): void
+    private function getDriverAssignment(int $driverId)
     {
-        $driverIds = $this->getActiveDriverIds();
-
-        if (!in_array($driverId, $driverIds, true)) {
-            $driverIds[] = $driverId;
-            Cache::put(self::ACTIVE_DRIVER_IDS_KEY, $driverIds, now()->addMinutes(self::CACHE_TTL_MINUTES));
-        }
-    }
-
-    public function forgetDriverId(int $driverId): void
-    {
-        $driverIds = $this->getActiveDriverIds();
-
-        $driverIds = array_values(array_filter(
-            $driverIds,
-            static fn (int $currentDriverId) => $currentDriverId !== $driverId
-        ));
-
-        Cache::put(self::ACTIVE_DRIVER_IDS_KEY, $driverIds, now()->addMinutes(self::CACHE_TTL_MINUTES));
+        return Cache::remember(
+            "driver.assignment.{$driverId}",
+            self::ASSIGNMENT_CACHE_TTL_SECONDS,
+            fn () => $this->assignmentRepository->getActiveAssignmentByUserId($driverId)
+        );
     }
 
     public function updateLocationAndBroadcast(int $driverId, string $driverName, array $data): ?array
@@ -105,7 +143,7 @@ class LocationService
             return null;
         }
 
-        $assignment = $this->assignmentRepository->getActiveAssignmentByUserId($driverId);
+        $assignment = $this->getDriverAssignment($driverId);
         $vehicle = $assignment ? $assignment->vehicle : null;
 
         $payload = [
@@ -125,7 +163,6 @@ class LocationService
         // Guardado ultrarrápido en RAM con Redis para acceso instantáneo
         Cache::put($this->getDriverLocationKey($driverId), $payload, now()->addMinutes(self::CACHE_TTL_MINUTES));
         Cache::put($this->getDriverOnlineKey($driverId), true, now()->addMinutes(self::CACHE_TTL_MINUTES));
-        $this->rememberDriverId($driverId);
 
         // Validar si el vehículo está participando en un evento activo institucional
         $isInEvent = false;
@@ -161,7 +198,6 @@ class LocationService
     {
         Cache::forget($this->getDriverLocationKey($driverId));
         Cache::forget($this->getDriverOnlineKey($driverId));
-        $this->forgetDriverId($driverId);
 
         try {
             broadcast(new DriverOffline($driverId));
@@ -178,7 +214,7 @@ class LocationService
             $status = ($activeTrip->state_id === State::ACCEPTED) ? 'accepted' : 'started';
             try {
                 broadcast(new TripLocationUpdated(
-                    $activeTrip->id,
+                    $activeTrip,
                     $driverId,
                     $latitude,
                     $longitude,

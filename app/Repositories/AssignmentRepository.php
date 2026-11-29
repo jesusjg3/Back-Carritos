@@ -10,14 +10,45 @@ class AssignmentRepository
     public function getActiveAssignmentByUserId(int $userId): ?Assignment
     {
         return Assignment::where('user_id', $userId)
+            ->where('is_active', true)
             ->with(['vehicle', 'shift', 'events' => function ($eventsQuery) {
                 $now = now();
-                $eventsQuery->where('start_date', '<=', $now)
+                $eventsQuery->where('is_active', true)
+                            ->where('start_date', '<=', $now)
                             ->where('end_date', '>=', $now);
             }])
             ->first();
     }
     
+    /** Active assignments of the given drivers with what the access rule needs, in one query. */
+    public function getActiveAssignmentsForUsers(array $userIds)
+    {
+        return Assignment::whereIn('user_id', $userIds)
+            ->where('is_active', true)
+            ->with(['user.rol', 'vehicle', 'shift'])
+            ->get();
+    }
+
+    public function getActiveUserIdsByShiftId(int $shiftId): array
+    {
+        return Assignment::where('shift_id', $shiftId)->where('is_active', true)->pluck('user_id')->all();
+    }
+
+    public function getActiveUserIdsByVehicleId(int $vehicleId): array
+    {
+        return Assignment::where('vehicle_id', $vehicleId)->where('is_active', true)->pluck('user_id')->all();
+    }
+
+    public function getUserIdsByAssignmentIds(array $assignmentIds): array
+    {
+        return Assignment::withTrashed()->whereIn('id', $assignmentIds)->pluck('user_id')->all();
+    }
+
+    public function getActiveDriverIds(): array
+    {
+        return Assignment::where('is_active', true)->pluck('user_id')->all();
+    }
+
     public function all(?string $search = null, int $perPage = 10, ?string $status = null): LengthAwarePaginator | array
     {
         $assignmentQuery = Assignment::withTrashed()->with([
@@ -94,6 +125,14 @@ class AssignmentRepository
         $assignment->is_active = !$assignment->is_active;
         $assignment->save();
         return $assignment;
+    }
+
+    public function userHasActiveAssignment(int $userId, ?int $ignoreAssignmentId = null): bool
+    {
+        return Assignment::where('user_id', $userId)
+            ->where('is_active', true)
+            ->when($ignoreAssignmentId, static fn ($queryBuilder) => $queryBuilder->where('id', '<>', $ignoreAssignmentId))
+            ->exists();
     }
 
     public function isVehicleAssigned(int $vehicleId, ?int $ignoreAssignmentId = null): bool

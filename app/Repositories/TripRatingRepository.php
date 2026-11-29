@@ -16,6 +16,14 @@ class TripRatingRepository
         return TripRating::findOrFail($id);
     }
 
+    public function existsFor(int $tripId, int $emitterId, int $receiverId): bool
+    {
+        return TripRating::where('trip_id', $tripId)
+            ->where('emitter_id', $emitterId)
+            ->where('receiver_id', $receiverId)
+            ->exists();
+    }
+
     public function create(array $data)
     {
         return TripRating::create($data);

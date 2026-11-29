@@ -15,6 +15,10 @@ Broadcast::channel('passenger.{id}', function ($user, $id) {
     return $user->is_active && (int) $user->id === (int) $id;
 });
 
+Broadcast::channel('user.{id}', function ($user, $id) {
+    return $user->is_active && (int) $user->id === (int) $id;
+});
+
 Broadcast::channel('driver.{id}', function ($user, $id) {
     return $user->is_active && (int) $user->id === (int) $id;
 });

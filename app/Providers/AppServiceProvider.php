@@ -2,6 +2,9 @@
 
 namespace App\Providers;
 
+use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 
 use App\Models\User;
@@ -15,6 +18,8 @@ use App\Models\Complaint;
 
 class AppServiceProvider extends ServiceProvider
 {
+    private const LOGIN_ATTEMPTS_PER_MINUTE = 5;
+
     /**
      * Register any application services.
      */
@@ -32,6 +37,10 @@ class AppServiceProvider extends ServiceProvider
         Trip::observe(TripObserver::class);
         Destination::observe(DestinationObserver::class);
         Complaint::observe(ComplaintObserver::class);
+
+        // Keyed by email and IP: users behind the same campus NAT must not lock each other out.
+        RateLimiter::for('login', fn (Request $request) => Limit::perMinute(self::LOGIN_ATTEMPTS_PER_MINUTE)
+            ->by(strtolower((string) $request->input('email')) . '|' . $request->ip()));
     }
 }
 

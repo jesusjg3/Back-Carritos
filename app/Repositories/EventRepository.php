@@ -80,6 +80,8 @@ class EventRepository
             ->join('events', 'events.id', '=', 'assignment_event.event_id')
             ->where('events.start_date', '<=', now())
             ->where('events.end_date', '>=', now())
+            ->whereNull('events.deleted_at')
+            ->where('events.is_active', true)
             ->pluck('assignment_event.assignment_id')
             ->toArray();
     }
@@ -91,6 +93,8 @@ class EventRepository
             ->join('assignments', 'assignments.id', '=', 'assignment_event.assignment_id')
             ->where('events.start_date', '<=', now())
             ->where('events.end_date', '>=', now())
+            ->whereNull('events.deleted_at')
+            ->where('events.is_active', true)
             ->whereNull('assignments.deleted_at')
             ->pluck('assignments.vehicle_id')
             ->filter()

@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Exceptions\DomainException;
 use App\Repositories\TripRepository;
 use App\Repositories\AssignmentRepository;
 use App\Models\Trip;
@@ -9,6 +10,8 @@ use App\Models\TripPassenger;
 use App\Models\User;
 use App\Models\State;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Throwable;
 use App\Events\NewTripRequest;
 use App\Events\TripTaken;
 use App\Events\TripAccepted;
@@ -21,21 +24,28 @@ use App\Events\PassengerCancelledTrip;
 use App\Events\PassengerJoinRequested;
 use App\Helpers\GeoHelper;
 use App\Jobs\SendPushNotificationJob;
-use Exception;
 
 class TripService
 {
+    private const CARPOOL_DESTINATION_RADIUS_METERS = 150;
+    private const METERS_PER_KILOMETER = 1000;
+    private const VEHICLE_IN_EVENT_MESSAGE = 'Tu vehículo participa en un evento y no puede aceptar viajes de pasajeros.';
+    private const AUTO_RETRY_REASON = 'auto_retry';
+
     protected TripRepository $tripRepo;
     protected AssignmentRepository $assignmentRepo;
     protected StatesService $statesService;
     protected ExpoPushService $pushService;
+    protected LocationService $locationService;
 
     public function __construct(
         TripRepository $tripRepo,
         AssignmentRepository $assignmentRepo,
         StatesService $statesService, 
-        ExpoPushService $pushService
+        ExpoPushService $pushService,
+        LocationService $locationService
     ) {
+        $this->locationService = $locationService;
         $this->tripRepo = $tripRepo;
         $this->assignmentRepo = $assignmentRepo;
         $this->statesService = $statesService;
@@ -85,7 +95,7 @@ class TripService
             ];
         });
 
-        $stats = $this->tripRepo->getStats($search);
+        $stats = $this->tripRepo->getStats();
 
         $result = $paginator->toArray();
         $result['total_registrados'] = $stats['total_registrados'];
@@ -98,47 +108,20 @@ class TripService
     public function requestTrip(array $data, User $user)
     {
         if ($this->tripRepo->getCurrentActiveTripForUser($user->id)) {
-            throw new Exception('Ya tienes un viaje activo.', 409);
+            throw new DomainException('Ya tienes un viaje activo.', DomainException::CONFLICT);
         }
 
-        // Búsqueda y evaluación de compatibilidad de desvío con OSRM FUERA de la transacción.
-        // Se ejecuta la llamada HTTP externa antes del bloqueo transaccional de PostgreSQL
-        // para prevenir saturación del pool de conexiones ante latencia o fallos de red.
-        $activeTrips = $this->tripRepo->findActiveTripsForRoute(
-            $data['destination_address'],
-            $data['passengers_count'] ?? 1,
-            $user->id
-        );
-
-        $matchedTripId = null;
-        if ($activeTrips->isNotEmpty()) {
-            foreach ($activeTrips as $candidateTrip) {
-                $driverLocation = $this->tripRepo->getDriverLocation($candidateTrip->driver_id);
-
-                if ($driverLocation && isset($driverLocation['latitude'], $driverLocation['longitude'])) {
-                    $isValidDetour = GeoHelper::isDetourValid(
-                        (float) $driverLocation['latitude'],
-                        (float) $driverLocation['longitude'],
-                        (float) $data['origin_lat'],
-                        (float) $data['origin_lng'],
-                        (float) $candidateTrip->destination_lat,
-                        (float) $candidateTrip->destination_lng
-                    );
-
-                    if (!$isValidDetour) {
-                        continue;
-                    }
-                }
-
-                $matchedTripId = $candidateTrip->id;
-                break;
-            }
-        }
+        // La evaluación de desvío con OSRM hace una llamada HTTP externa: se ejecuta FUERA de la
+        // transacción para no retener la conexión de PostgreSQL ante latencia o fallos de red.
+        $matchedTripId = $this->findCompatibleTripId($data, $user);
 
         return DB::transaction(function () use ($data, $user, $matchedTripId) {
-            // Re-verificar bajo la transacción para evitar solicitudes concurrentes duplicadas
+            // Bloquear la fila del usuario serializa las solicitudes simultáneas (doble toque);
+            // sin el bloqueo ambas pasan la verificación y se crean dos viajes.
+            $this->tripRepo->lockUser($user->id);
+
             if ($this->tripRepo->getCurrentActiveTripForUser($user->id)) {
-                throw new Exception('Ya tienes un viaje activo.', 409);
+                throw new DomainException('Ya tienes un viaje activo.', DomainException::CONFLICT);
             }
 
             $pickupData = [
@@ -148,38 +131,100 @@ class TripService
                 'passengers_count' => $data['passengers_count'] ?? 1,
             ];
 
-            if ($matchedTripId !== null) {
-                $trip = $this->tripRepo->findLocked($matchedTripId);
+            $joinedTrip = $matchedTripId !== null ? $this->joinStartedTrip($matchedTripId, $user, $data, $pickupData) : null;
 
-                // Confirmar que el viaje sigue en curso antes de agregarse
-                if ($trip->state_id === State::STARTED) {
-                    $existingPassenger = $this->tripRepo->getPassengerInTrip($trip->id, $user->id);
+            return $joinedTrip ?? $this->createRequestedTrip($data, $user, $pickupData);
+        });
+    }
 
-                    if (!$existingPassenger) {
-                        $this->tripRepo->addPassengerToTrip($trip->id, $user->id, 'requested', $pickupData);
-                    } elseif ($existingPassenger->status === 'cancelled') {
-                        $this->tripRepo->updatePassengerStatus($trip->id, $user->id, 'requested', $pickupData);
-                    }
+    /**
+     * Carpool matching uses coordinates, not address text: the same place is typed in many ways.
+     * Without a known driver position the detour cannot be checked, so the candidate is rejected.
+     */
+    private function findCompatibleTripId(array $data, User $user): ?int
+    {
+        $candidateTrips = $this->tripRepo->findActiveTripsForRoute($data['passengers_count'] ?? 1, $user->id);
 
-                    $trip->load(['passengers', 'driver', 'state']);
+        foreach ($candidateTrips as $candidateTrip) {
+            $distanceMeters = GeoHelper::calculateDistanceKm(
+                (float) $data['destination_lat'],
+                (float) $data['destination_lng'],
+                (float) $candidateTrip->destination_lat,
+                (float) $candidateTrip->destination_lng
+            ) * self::METERS_PER_KILOMETER;
 
-                    broadcast(new PassengerJoinRequested($trip, $user, $data));
-                    return $this->formatTripResponse($trip);
-                }
+            if ($distanceMeters > self::CARPOOL_DESTINATION_RADIUS_METERS) {
+                continue;
             }
 
-            // Crear un nuevo viaje si no hubo viaje compatible o si el encontrado ya no está disponible
-            $trip = $this->tripRepo->create(array_merge($data, [
-                'state_id' => State::REQUESTED,
-            ]));
+            $driverLocation = $this->tripRepo->getDriverLocation($candidateTrip->driver_id);
+            if (!$driverLocation || !GeoHelper::isDetourValid(
+                (float) $driverLocation['latitude'],
+                (float) $driverLocation['longitude'],
+                (float) $data['origin_lat'],
+                (float) $data['origin_lng'],
+                (float) $candidateTrip->destination_lat,
+                (float) $candidateTrip->destination_lng
+            )) {
+                continue;
+            }
 
-            $this->tripRepo->addPassengerToTrip($trip->id, $user->id, 'requested', $pickupData);
+            return $candidateTrip->id;
+        }
 
-            $trip->load(['passengers', 'driver', 'state']);
-            broadcast(new NewTripRequest($trip));
+        return null;
+    }
 
-            return $this->formatTripResponse($trip);
-        });
+    private function joinStartedTrip(int $tripId, User $user, array $data, array $pickupData): ?array
+    {
+        $trip = $this->tripRepo->findLocked($tripId);
+
+        // El viaje pudo terminar mientras se evaluaba el desvío: se crea uno nuevo en su lugar.
+        if ($trip->state_id !== State::STARTED) {
+            return null;
+        }
+
+        $existingPassenger = $this->tripRepo->getPassengerInTrip($trip->id, $user->id);
+
+        if (!$existingPassenger) {
+            $this->tripRepo->addPassengerToTrip($trip->id, $user->id, TripPassenger::STATUS_REQUESTED, $pickupData);
+        } elseif ($existingPassenger->status === TripPassenger::STATUS_CANCELLED) {
+            $this->tripRepo->updatePassengerStatus($trip->id, $user->id, TripPassenger::STATUS_REQUESTED, $pickupData);
+        }
+
+        $trip->load(['passengers', 'driver', 'state']);
+        broadcast(new PassengerJoinRequested($trip, $user, $data));
+
+        return $this->formatTripResponse($trip);
+    }
+
+    private function createRequestedTrip(array $data, User $user, array $pickupData): array
+    {
+        $trip = $this->tripRepo->create(array_merge($data, ['state_id' => State::REQUESTED]));
+        $this->tripRepo->addPassengerToTrip($trip->id, $user->id, TripPassenger::STATUS_REQUESTED, $pickupData);
+
+        $trip->load(['passengers', 'driver', 'state']);
+        $this->broadcastToEligibleDrivers($trip);
+
+        return $this->formatTripResponse($trip);
+    }
+
+    /**
+     * A request nobody can take is not an error: it stays REQUESTED and the expiry command retries it.
+     */
+    private function broadcastToEligibleDrivers(Trip $trip): void
+    {
+        foreach ($this->locationService->getEligibleDriverIds() as $driverId) {
+            try {
+                broadcast(new NewTripRequest($trip, $driverId));
+            } catch (Throwable $throwable) {
+                Log::error('Error broadcasting NewTripRequest', [
+                    'trip_id' => $trip->id,
+                    'driver_id' => $driverId,
+                    'error' => $throwable->getMessage(),
+                ]);
+            }
+        }
     }
 
     public function acceptTripById(int $tripId, User $driver, ?int $passengerId = null)
@@ -188,11 +233,16 @@ class TripService
             $trip = $this->tripRepo->findLocked($tripId);
 
             if ($trip->state_id !== State::REQUESTED) {
-                throw new Exception('El viaje ya no está disponible para aceptar.', 409);
+                throw new DomainException('El viaje ya no está disponible para aceptar.', DomainException::CONFLICT);
             }
 
             if ($trip->driver_id !== null && $trip->driver_id !== $driver->id) {
-                throw new Exception('El viaje ya fue tomado por otro conductor.', 409);
+                throw new DomainException('El viaje ya fue tomado por otro conductor.', DomainException::CONFLICT);
+            }
+
+            $driverVehicleId = $this->assignmentRepo->getActiveAssignmentByUserId($driver->id)?->vehicle_id;
+            if ($this->locationService->isVehicleInActiveEvent($driverVehicleId)) {
+                throw new DomainException(self::VEHICLE_IN_EVENT_MESSAGE, DomainException::CONFLICT);
             }
 
             if ($trip->driver_id === null) {
@@ -206,13 +256,13 @@ class TripService
             if ($passengerId) {
                 $passenger = $this->tripRepo->getPassengerInTrip($tripId, $passengerId);
                 if (!$passenger || $passenger->status !== TripPassenger::STATUS_REQUESTED) {
-                    throw new Exception('La solicitud del pasajero ya no es válida.', 400);
+                    throw new DomainException('La solicitud del pasajero ya no es válida.', DomainException::BAD_REQUEST);
                 }
                 $this->tripRepo->updatePassengerStatus($tripId, $passengerId, TripPassenger::STATUS_ACCEPTED);
             } else {
                 $accepted = $this->tripRepo->updateAllPassengersStatus($tripId, TripPassenger::STATUS_REQUESTED, TripPassenger::STATUS_ACCEPTED);
                 if ($accepted === 0) {
-                    throw new Exception('El viaje no tiene solicitudes pendientes.', 409);
+                    throw new DomainException('El viaje no tiene solicitudes pendientes.', DomainException::CONFLICT);
                 }
             }
 
@@ -234,34 +284,29 @@ class TripService
         });
     }
 
-    public function acceptTrip(Trip $trip, User $driver)
-    {
-        return $this->acceptTripById($trip->id, $driver);
-    }
-
     public function acceptPassengerInTrip(int $tripId, User $driver, int $passengerId)
     {
         return DB::transaction(function () use ($tripId, $driver, $passengerId) {
             $trip = $this->tripRepo->findLocked($tripId);
 
             if ($trip->driver_id !== $driver->id) {
-                throw new \Exception('No autorizado para gestionar este viaje.', 403);
+                throw new DomainException('No autorizado para gestionar este viaje.', DomainException::FORBIDDEN);
             }
 
             if (!in_array($trip->state_id, [State::ACCEPTED, State::STARTED])) {
-                throw new \Exception('El viaje no está activo.', 400);
+                throw new DomainException('El viaje no está activo.', DomainException::BAD_REQUEST);
             }
 
             $existingPassenger = $this->tripRepo->getPassengerInTrip($tripId, $passengerId);
             if (!$existingPassenger || $existingPassenger->status !== TripPassenger::STATUS_REQUESTED) {
-                throw new \Exception('La solicitud del pasajero ya no es válida.', 400);
+                throw new DomainException('La solicitud del pasajero ya no es válida.', DomainException::BAD_REQUEST);
             }
 
             // Validar capacidad usando el repositorio correspondiente
             $driverAssignment = $this->assignmentRepo->getActiveAssignmentByUserId($driver->id);
                 
             if (!$driverAssignment || !$driverAssignment->vehicle) {
-                throw new \Exception('No tienes un vehículo asignado activo.', 400);
+                throw new DomainException('No tienes un vehículo asignado activo.', DomainException::BAD_REQUEST);
             }
 
             $capacity = $driverAssignment->vehicle->capacity;
@@ -269,7 +314,7 @@ class TripService
             $newPassengersCount = $existingPassenger->passengers_count ?? 1;
 
             if (($activePassengers + $newPassengersCount) > $capacity) {
-                throw new \Exception('Capacidad máxima del vehículo excedida.', 400);
+                throw new DomainException('Capacidad máxima del vehículo excedida.', DomainException::BAD_REQUEST);
             }
 
             $this->tripRepo->updatePassengerStatus($tripId, $passengerId, TripPassenger::STATUS_ACCEPTED);
@@ -295,7 +340,7 @@ class TripService
             $trip = $this->tripRepo->findLocked($tripId);
             
             if ($trip->driver_id !== $user->id) {
-                throw new Exception('No autorizado para iniciar este viaje.', 403);
+                throw new DomainException('No autorizado para iniciar este viaje.', DomainException::FORBIDDEN);
             }
 
             if ($trip->state_id === State::STARTED) {
@@ -304,7 +349,7 @@ class TripService
             }
 
             if ($trip->state_id !== State::ACCEPTED) {
-                throw new Exception('Solo se puede iniciar un viaje aceptado.', 400);
+                throw new DomainException('Solo se puede iniciar un viaje aceptado.', DomainException::BAD_REQUEST);
             }
 
             $trip = $this->tripRepo->update($trip, [
@@ -313,7 +358,7 @@ class TripService
             ]);
 
             // Auto-board all accepted passengers to avoid skipping the boarding phase
-            $this->tripRepo->updateAllPassengersStatus($tripId, 'accepted', 'boarded');
+            $this->tripRepo->updateAllPassengersStatus($tripId, TripPassenger::STATUS_ACCEPTED, TripPassenger::STATUS_BOARDED);
 
             $trip->load(['passengers', 'driver', 'state']);
             broadcast(new TripStarted($trip));
@@ -337,16 +382,16 @@ class TripService
             $trip = $this->tripRepo->findLocked($tripId);
             
             if ($trip->driver_id !== $driver->id) {
-                throw new Exception('No autorizado.', 403);
+                throw new DomainException('No autorizado.', DomainException::FORBIDDEN);
             }
 
             if ($trip->state_id !== State::STARTED) {
-                throw new Exception('El viaje debe estar iniciado para abordar pasajeros.', 400);
+                throw new DomainException('El viaje debe estar iniciado para abordar pasajeros.', DomainException::BAD_REQUEST);
             }
 
             $passenger = $this->tripRepo->getPassengerInTrip($trip->id, $passengerId);
             if (!$passenger || $passenger->status !== TripPassenger::STATUS_ACCEPTED) {
-                throw new Exception('El pasajero no tiene una solicitud aceptada para abordar.', 400);
+                throw new DomainException('El pasajero no tiene una solicitud aceptada para abordar.', DomainException::BAD_REQUEST);
             }
             
             $this->tripRepo->updatePassengerStatus($trip->id, $passengerId, TripPassenger::STATUS_BOARDED);
@@ -364,16 +409,16 @@ class TripService
             $trip = $this->tripRepo->findLocked($tripId);
             
             if ($trip->driver_id !== $driver->id) {
-                throw new Exception('No autorizado.', 403);
+                throw new DomainException('No autorizado.', DomainException::FORBIDDEN);
             }
 
             if ($trip->state_id !== State::STARTED) {
-                throw new Exception('El viaje debe estar iniciado para bajar pasajeros.', 400);
+                throw new DomainException('El viaje debe estar iniciado para bajar pasajeros.', DomainException::BAD_REQUEST);
             }
 
             $passenger = $this->tripRepo->getPassengerInTrip($trip->id, $passengerId);
             if (!$passenger || $passenger->status !== TripPassenger::STATUS_BOARDED) {
-                throw new Exception('El pasajero no está abordo en este viaje.', 400);
+                throw new DomainException('El pasajero no está abordo en este viaje.', DomainException::BAD_REQUEST);
             }
             
             $this->tripRepo->updatePassengerStatus($trip->id, $passengerId, TripPassenger::STATUS_DROPPED_OFF);
@@ -389,50 +434,25 @@ class TripService
     {
         return DB::transaction(function () use ($tripId, $passengerId, $driver) {
             $trip = $this->tripRepo->findLocked($tripId);
-            
+
             if ($trip->driver_id !== $driver->id) {
-                throw new Exception('No autorizado para cancelar este pasajero.', 403);
+                throw new DomainException('No autorizado para cancelar este pasajero.', DomainException::FORBIDDEN);
             }
 
             if (!in_array($trip->state_id, [State::ACCEPTED, State::STARTED], true)) {
-                throw new Exception('El viaje no permite cancelar pasajeros.', 400);
+                throw new DomainException('El viaje no permite cancelar pasajeros.', DomainException::BAD_REQUEST);
             }
 
             $passenger = $this->tripRepo->getPassengerInTrip($trip->id, $passengerId);
             if (!$passenger || !in_array($passenger->status, [TripPassenger::STATUS_REQUESTED, TripPassenger::STATUS_ACCEPTED], true)) {
-                throw new Exception('El pasajero no tiene una solicitud cancelable.', 400);
-            }
-            
-            // Marcar solo al pasajero como cancelado
-            $this->tripRepo->updatePassengerStatus($trip->id, $passengerId, TripPassenger::STATUS_CANCELLED);
-            
-            broadcast(new PassengerCancelledTrip($trip, $passengerId));
-
-            // Si ya no quedan pasajeros activos (todos bajaron o fueron cancelados), cancelar el viaje
-            $activePassengers = $this->tripRepo->getActivePassengersCount($trip->id);
-            if ($activePassengers === 0 && $trip->state_id !== State::FINISHED && $trip->state_id !== State::CANCELLED) {
-                $this->tripRepo->update($trip, ['state_id' => State::CANCELLED]);
-                
-                // Cancel all remaining passengers in this trip
-                $this->tripRepo->updateAllPassengersStatus($trip->id, TripPassenger::STATUS_REQUESTED, TripPassenger::STATUS_CANCELLED);
-                $this->tripRepo->updateAllPassengersStatus($trip->id, TripPassenger::STATUS_ACCEPTED, TripPassenger::STATUS_CANCELLED);
-                $this->tripRepo->updateAllPassengersStatus($trip->id, TripPassenger::STATUS_BOARDED, TripPassenger::STATUS_CANCELLED);
-
-                $trip->load(['passengers', 'driver', 'state']);
-                broadcast(new TripCancelled($trip, [$passengerId]));
-            } else {
-                $trip->load(['passengers', 'driver', 'state']);
-                // Se podría emitir un evento específico, pero el polling o re-render
-                // de ActiveTripCard lo actualizará. Opcionalmente usar TripLocationUpdated
+                throw new DomainException('El pasajero no tiene una solicitud cancelable.', DomainException::BAD_REQUEST);
             }
 
-            // Notificar al pasajero
-            SendPushNotificationJob::dispatch(
-                $passengerId,
-                "Viaje Cancelado",
-                "El conductor ha cancelado tu asignación en este viaje."
-            );
+            $this->removePassenger($trip, $passengerId);
 
+            SendPushNotificationJob::dispatch($passengerId, "Viaje Cancelado", "El conductor ha cancelado tu asignación en este viaje.");
+
+            $trip->load(['passengers', 'driver', 'state']);
             return $this->formatTripResponse($trip);
         });
     }
@@ -441,31 +461,52 @@ class TripService
     {
         return DB::transaction(function () use ($tripId, $passengerId, $driver) {
             $trip = $this->tripRepo->findLocked($tripId);
-            
+
             if ($trip->driver_id !== $driver->id) {
-                throw new Exception('No autorizado para rechazar a este pasajero.', 403);
+                throw new DomainException('No autorizado para rechazar a este pasajero.', DomainException::FORBIDDEN);
             }
 
             if (!in_array($trip->state_id, [State::ACCEPTED, State::STARTED], true)) {
-                throw new Exception('El viaje no permite rechazar pasajeros.', 400);
+                throw new DomainException('El viaje no permite rechazar pasajeros.', DomainException::BAD_REQUEST);
             }
 
             $passenger = $this->tripRepo->getPassengerInTrip($tripId, $passengerId);
             if (!$passenger || $passenger->status !== TripPassenger::STATUS_REQUESTED) {
-                throw new Exception('La solicitud del pasajero ya no es válida.', 400);
+                throw new DomainException('La solicitud del pasajero ya no es válida.', DomainException::BAD_REQUEST);
             }
-            
-            // Marcar al pasajero como cancelado
-            $this->tripRepo->updatePassengerStatus($trip->id, $passengerId, TripPassenger::STATUS_CANCELLED);
-            
-            // Usamos un flag especial o enviamos un evento con una razón
-            // En este caso PassengerCancelledTrip ya tiene trip y passengerId.
-            // Para distinguirlo, pasaremos un extra.
-            broadcast(new PassengerCancelledTrip($trip, $passengerId, 'auto_retry'));
+
+            // No push here on purpose: the passenger was never accepted, so a rejection is not news to them.
+            // Their app re-searches silently on the auto_retry reason.
+            $this->removePassenger($trip, $passengerId, self::AUTO_RETRY_REASON);
 
             $trip->load(['passengers', 'driver', 'state']);
             return $this->formatTripResponse($trip);
         });
+    }
+
+    /**
+     * Single path for every way a passenger leaves a trip (driver cancel, driver reject, passenger cancel),
+     * so the trip is cancelled whenever nobody active is left and the driver is freed.
+     *
+     * @return bool true when the trip itself was cancelled
+     */
+    private function removePassenger(Trip $trip, int $passengerId, ?string $retryReason = null): bool
+    {
+        $this->tripRepo->updatePassengerStatus($trip->id, $passengerId, TripPassenger::STATUS_CANCELLED);
+
+        if ($trip->driver_id) {
+            broadcast(new PassengerCancelledTrip($trip, $passengerId, $retryReason));
+        }
+
+        if ($this->tripRepo->getActivePassengersCount($trip->id) > 0) {
+            return false;
+        }
+
+        $this->tripRepo->update($trip, ['state_id' => State::CANCELLED]);
+        $trip->load(['passengers', 'driver', 'state']);
+        broadcast(new TripCancelled($trip, [$passengerId]));
+
+        return true;
     }
 
     public function finishTrip(int $tripId, User $user)
@@ -474,11 +515,11 @@ class TripService
             $trip = $this->tripRepo->findLocked($tripId);
             
             if ($trip->driver_id !== $user->id) {
-                throw new Exception('No autorizado para finalizar este viaje.', 403);
+                throw new DomainException('No autorizado para finalizar este viaje.', DomainException::FORBIDDEN);
             }
 
             if ($trip->state_id !== State::STARTED) {
-                throw new Exception('Solo se puede finalizar un viaje iniciado.', 400);
+                throw new DomainException('Solo se puede finalizar un viaje iniciado.', DomainException::BAD_REQUEST);
             }
 
             $trip = $this->tripRepo->update($trip, [
@@ -519,87 +560,71 @@ class TripService
                 return $this->formatTripResponse($trip);
             }
 
-            if (!$user->relationLoaded('rol')) {
-                $user->load('rol');
-            }
-            $roleName = $user->rol->rol_name;
+            $roleName = $user->loadMissing('rol')->rol->rol_name;
 
             if ($roleName === 'pasajero') {
-                $passenger = $this->tripRepo->getPassengerInTrip($tripId, $user->id);
-                if (!$passenger || !in_array($passenger->status, [TripPassenger::STATUS_REQUESTED, TripPassenger::STATUS_ACCEPTED, TripPassenger::STATUS_BOARDED], true)) {
-                    throw new Exception('No perteneces a un viaje activo con este identificador.', 403);
-                }
-
-                $this->tripRepo->updatePassengerStatus($tripId, $user->id, 'cancelled');
-                    
-                $activePassengers = $this->tripRepo->getActivePassengersCount($tripId);
-                    
-                if ($activePassengers === 0) {
-                    $this->tripRepo->update($trip, ['state_id' => State::CANCELLED]);
-                } else {
-                    // Notificar al conductor que este pasajero canceló
-                    if ($trip->driver_id) {
-                        broadcast(new \App\Events\PassengerCancelledTrip($trip, $user->id));
-                        SendPushNotificationJob::dispatch(
-                            $trip->driver_id,
-                            "Pasajero Canceló",
-                            "Un pasajero ha cancelado su solicitud."
-                        );
-                    }
-                    return $this->formatTripResponse($trip);
-                }
-            } else if ($roleName === 'conductor') {
-                if ($trip->driver_id !== $user->id) {
-                    throw new Exception('No autorizado para cancelar este viaje.', 403);
-                }
-
-                if (!in_array($trip->state_id, [State::ACCEPTED, State::STARTED], true)) {
-                    throw new Exception('El viaje no permite cancelación en este estado.', 400);
-                }
-                
-                if (empty($reason)) {
-                    throw new Exception('El motivo de cancelación es obligatorio para el conductor.', 400);
-                }
-                
-                $this->tripRepo->update($trip, [
-                    'state_id' => State::CANCELLED,
-                    'cancel_reason' => $reason
-                ]);
-
-                $autoRetryIds = [];
-                foreach ($trip->passengers as $passengerItem) {
-                    $status = $passengerItem->pivot->status ?? 'cancelled';
-                    if (in_array($status, ['requested', 'accepted'])) {
-                        $autoRetryIds[] = $passengerItem->id;
-                        broadcast(new PassengerCancelledTrip($trip, $passengerItem->id, 'auto_retry'));
-                    }
-                }
-
-                $this->tripRepo->cancelAllPassengers($tripId);
+                $this->cancelAsPassenger($trip, $user);
+            } elseif ($roleName === 'conductor') {
+                $this->cancelAsDriver($trip, $user, $reason);
+            } else {
+                throw new DomainException('No autorizado para cancelar este viaje.', DomainException::FORBIDDEN);
             }
 
             $trip->load(['passengers', 'driver', 'state']);
-            $excludedIds = isset($autoRetryIds) ? $autoRetryIds : [];
-            broadcast(new TripCancelled($trip, $excludedIds));
-
-            if ($roleName === 'pasajero' && $trip->driver_id) {
-                SendPushNotificationJob::dispatch(
-                    $trip->driver_id,
-                    "Viaje Cancelado",
-                    "Un pasajero ha cancelado su solicitud."
-                );
-            } else if ($roleName === 'conductor') {
-                foreach ($trip->passengers as $passengerItem) {
-                    SendPushNotificationJob::dispatch(
-                        $passengerItem->id,
-                        "Viaje Cancelado",
-                        "El conductor ha cancelado el viaje."
-                    );
-                }
-            }
-
             return $this->formatTripResponse($trip);
         });
+    }
+
+    private function cancelAsPassenger(Trip $trip, User $user): void
+    {
+        $passenger = $this->tripRepo->getPassengerInTrip($trip->id, $user->id);
+        if (!$passenger || !in_array($passenger->status, TripPassenger::ACTIVE_STATUSES, true)) {
+            throw new DomainException('No perteneces a un viaje activo con este identificador.', DomainException::FORBIDDEN);
+        }
+
+        $tripWasCancelled = $this->removePassenger($trip, $user->id);
+
+        if ($trip->driver_id) {
+            SendPushNotificationJob::dispatch(
+                $trip->driver_id,
+                $tripWasCancelled ? "Viaje Cancelado" : "Pasajero Canceló",
+                "Un pasajero ha cancelado su solicitud."
+            );
+        }
+    }
+
+    private function cancelAsDriver(Trip $trip, User $user, ?string $reason): void
+    {
+        if ($trip->driver_id !== $user->id) {
+            throw new DomainException('No autorizado para cancelar este viaje.', DomainException::FORBIDDEN);
+        }
+
+        if (!in_array($trip->state_id, [State::ACCEPTED, State::STARTED], true)) {
+            throw new DomainException('El viaje no permite cancelación en este estado.', DomainException::BAD_REQUEST);
+        }
+
+        if (empty($reason)) {
+            throw new DomainException('El motivo de cancelación es obligatorio para el conductor.', DomainException::BAD_REQUEST);
+        }
+
+        $this->tripRepo->update($trip, ['state_id' => State::CANCELLED, 'cancel_reason' => $reason]);
+
+        $pendingPassengerIds = [];
+        foreach ($trip->passengers as $passengerItem) {
+            if (in_array($passengerItem->pivot->status ?? null, [TripPassenger::STATUS_REQUESTED, TripPassenger::STATUS_ACCEPTED], true)) {
+                $pendingPassengerIds[] = $passengerItem->id;
+                broadcast(new PassengerCancelledTrip($trip, $passengerItem->id, self::AUTO_RETRY_REASON));
+            }
+        }
+
+        $this->tripRepo->cancelAllPassengers($trip->id);
+
+        $trip->load(['passengers', 'driver', 'state']);
+        broadcast(new TripCancelled($trip, $pendingPassengerIds));
+
+        foreach ($trip->passengers as $passengerItem) {
+            SendPushNotificationJob::dispatch($passengerItem->id, "Viaje Cancelado", "El conductor ha cancelado el viaje.");
+        }
     }
 
     private function formatTripResponse(Trip $trip): array

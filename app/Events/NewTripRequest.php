@@ -16,9 +16,12 @@ class NewTripRequest implements ShouldBroadcastNow
 
     public $trip;
 
-    public function __construct(Trip $trip)
+    public $driverId;
+
+    public function __construct(Trip $trip, int $driverId)
     {
         $this->trip = $trip;
+        $this->driverId = $driverId;
     }
 
     public function broadcastWith()
@@ -39,9 +42,8 @@ class NewTripRequest implements ShouldBroadcastNow
 
     public function broadcastOn()
     {
-        // Assuming a simple 'drivers' channel for now, as user didn't specify zone logic yet.
-        // In production this should probably be specific to a city or zone.
-        return new PrivateChannel('drivers');
+        // One channel per eligible driver: the shared 'drivers' channel reached drivers in an event too.
+        return new PrivateChannel("driver.{$this->driverId}");
     }
 
     public function broadcastAs()

@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Exceptions\DomainException;
 use App\Models\Trip;
 use App\Models\User;
 use App\Models\TripRating;
@@ -44,7 +45,7 @@ class TripRatingService
         }
 
         if ($trip->state_id !== State::FINISHED) {
-            throw new \Exception('Solo se pueden calificar viajes finalizados.');
+            throw new DomainException('Solo se pueden calificar viajes finalizados.');
         }
 
         // Determine receiver(s). A conductor can submit one evaluation for the
@@ -54,7 +55,7 @@ class TripRatingService
             if ($receiverId) {
                 $receiver = $trip->passengers->firstWhere('id', $receiverId);
                 if (!$receiver || $receiver->pivot->status !== TripPassenger::STATUS_DROPPED_OFF) {
-                    throw new \Exception("El usuario especificado no es pasajero de este viaje.");
+                    throw new DomainException("El usuario especificado no es pasajero de este viaje.");
                 }
                 $receivers = collect([$receiver]);
             } else {
@@ -63,29 +64,37 @@ class TripRatingService
                 );
 
                 if ($receivers->isEmpty()) {
-                    throw new \Exception("No hay pasajeros finalizados para calificar.");
+                    throw new DomainException("No hay pasajeros finalizados para calificar.");
                 }
             }
         } else {
             // Emisor es pasajero, receptor es conductor
             $passenger = $trip->passengers->firstWhere('id', $fromUser->id);
             if (!$passenger || $passenger->pivot->status !== TripPassenger::STATUS_DROPPED_OFF) {
-                throw new \Exception("El usuario no pertenece a esta carrera.");
+                throw new DomainException("El usuario no pertenece a esta carrera.");
             }
             if (!$trip->driver_id) {
-                throw new \Exception("Esta carrera no tiene conductor asignado.");
+                throw new DomainException("Esta carrera no tiene conductor asignado.");
             }
             $receivers = collect([$this->userRepo->find($trip->driver_id)]);
         }
 
         if ($score < 1 || $score > 5) {
-            throw new \Exception('Puntaje inválido');
+            throw new DomainException('Puntaje inválido');
         }
 
         return DB::transaction(function () use ($trip, $fromUser, $receivers, $score, $comment) {
             $ratings = [];
 
             foreach ($receivers as $toUser) {
+                // The profile lock serializes concurrent submissions for the same receiver,
+                // so the duplicate check below cannot race with a second request.
+                $ratingProfile = $this->userRepo->getRatingProfileForUpdate($toUser->id);
+
+                if ($this->tripRatingRepo->existsFor($trip->id, $fromUser->id, $toUser->id)) {
+                    throw new DomainException('Ya calificaste este viaje.', DomainException::CONFLICT);
+                }
+
                 $rating = $this->tripRatingRepo->create([
                     'trip_id' => $trip->id,
                     'emitter_id' => $fromUser->id,
@@ -93,8 +102,6 @@ class TripRatingService
                     'rating' => $score,
                     'comment' => $comment,
                 ]);
-
-                $ratingProfile = $this->userRepo->getRatingProfileForUpdate($toUser->id);
 
                 $currentScore = (float) $ratingProfile->score;
                 $currentCount = (int) $ratingProfile->rating_count;

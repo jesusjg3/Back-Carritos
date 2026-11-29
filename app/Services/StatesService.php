@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Exceptions\DomainException;
 use App\Repositories\StateRepository;
 
 class StatesService
@@ -53,7 +54,7 @@ class StatesService
     public function deleteState(int $id)
     {
         if (in_array($id, self::RESERVED_IDS)) {
-            abort(422, 'No se puede eliminar un estado crítico del sistema.');
+            throw new DomainException('No se puede eliminar un estado crítico del sistema.', DomainException::UNPROCESSABLE);
         }
         return $this->stateRepository->delete($id);
     }

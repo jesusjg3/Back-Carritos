@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Exceptions\DomainException;
 use App\Models\Trip;
 use App\Models\TripPosition;
 use App\Models\User;
@@ -30,11 +31,11 @@ class TripPositionService
 
 
         if ($trip->driver_id !== $user->id) {
-            throw new \Exception('No autorizado para enviar posición de esta carrera.', 403);
+            throw new DomainException('No autorizado para enviar posición de esta carrera.', DomainException::FORBIDDEN);
         }
 
         if (!in_array($trip->state_id, [State::ACCEPTED, State::STARTED], true)) {
-            throw new \Exception('Solo se puede enviar posición en un viaje activo.', 400);
+            throw new DomainException('Solo se puede enviar posición en un viaje activo.', DomainException::BAD_REQUEST);
         }
 
         return $this->tripPositionRepo->create([

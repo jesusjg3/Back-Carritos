@@ -28,7 +28,11 @@ class PassengerDroppedOff implements ShouldBroadcastNow
         return [
             'trip_id' => $this->trip->id,
             'passenger_id' => $this->passengerId,
-            'trip' => $this->trip,
+            'trip' => [
+                'id' => $this->trip->id,
+                'state_id' => $this->trip->state_id,
+                'driver_id' => $this->trip->driver_id,
+            ],
         ];
     }
 

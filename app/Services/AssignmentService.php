@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Exceptions\DomainException;
 use App\Repositories\AssignmentRepository;
 use App\Repositories\ShiftRepository;
 use App\Repositories\UserRepository;
@@ -13,7 +14,8 @@ class AssignmentService
         protected AssignmentRepository $assignmentRepository,
         protected UserRepository $userRepository,
         protected ShiftRepository $shiftRepository,
-        protected VehicleRepository $vehicleRepository
+        protected VehicleRepository $vehicleRepository,
+        protected SessionRevocationService $sessionRevocation
     ) {}
 
     public function getAllAssignments(?string $search = null, int $perPage = 10, ?string $status = null)
@@ -28,22 +30,66 @@ class AssignmentService
 
     public function createAssignment(array $assignmentData)
     {
-        return $this->assignmentRepository->create($assignmentData);
+        $assignment = $this->assignmentRepository->create($assignmentData);
+        LocationService::forgetActiveEventVehicleIds();
+        return $assignment;
     }
 
     public function updateAssignment(int $assignmentId, array $assignmentData)
     {
-        return $this->assignmentRepository->update($assignmentId, $assignmentData);
+        $before = $this->assignmentRepository->find($assignmentId);
+        $isDeactivating = $before->is_active && array_key_exists('is_active', $assignmentData) && !$assignmentData['is_active'];
+        if ($isDeactivating) {
+            $this->sessionRevocation->assertNoTripInProgress($before->user_id);
+        }
+
+        $updated = $this->assignmentRepository->update($assignmentId, $assignmentData);
+        $this->afterAssignmentChanged([$before->user_id, $updated->user_id]);
+        return $updated;
     }
 
     public function deleteAssignment(int $assignmentId)
     {
-        return $this->assignmentRepository->delete($assignmentId);
+        $assignment = $this->assignmentRepository->find($assignmentId);
+        if ($assignment->is_active) {
+            $this->sessionRevocation->assertNoTripInProgress($assignment->user_id);
+        }
+
+        $deleted = $this->assignmentRepository->delete($assignmentId);
+        $this->afterAssignmentChanged([$assignment->user_id]);
+        return $deleted;
+    }
+
+    private function afterAssignmentChanged(array $userIds): void
+    {
+        LocationService::forgetActiveEventVehicleIds();
+        $this->sessionRevocation->revokeDriversNoLongerAllowed($userIds, false);
     }
 
     public function toggleStatus(int $assignmentId)
     {
-        return $this->assignmentRepository->toggleStatus($assignmentId);
+        $assignment = $this->assignmentRepository->find($assignmentId);
+
+        // Reactivating must pass the same checks as creating: the vehicle or driver may have been taken meanwhile.
+        if (!$assignment->is_active) {
+            if (!$assignment->shift_id || !$assignment->vehicle_id) {
+                throw new DomainException('La asignación no tiene horario o vehículo para activarse.', DomainException::UNPROCESSABLE);
+            }
+
+            $this->validateAssignmentAvailability([
+                'user_id' => $assignment->user_id,
+                'shift_id' => $assignment->shift_id,
+                'vehicle_id' => $assignment->vehicle_id,
+            ], $assignmentId);
+        }
+
+        if ($assignment->is_active) {
+            $this->sessionRevocation->assertNoTripInProgress($assignment->user_id);
+        }
+
+        $toggledAssignment = $this->assignmentRepository->toggleStatus($assignmentId);
+        $this->afterAssignmentChanged([$assignment->user_id]);
+        return $toggledAssignment;
     }
 
     /**
@@ -54,21 +100,25 @@ class AssignmentService
     {
         $driverUser = $this->userRepository->find($assignmentData['user_id']);
         if ($driverUser->rol?->rol_name !== 'conductor' || !$driverUser->is_active) {
-            abort(422, 'Solo se pueden asignar conductores activos.');
+            throw new DomainException('Solo se pueden asignar conductores activos.', DomainException::UNPROCESSABLE);
         }
 
         $workShift = $this->shiftRepository->find($assignmentData['shift_id']);
         if (!$workShift->is_active || $workShift->trashed()) {
-            abort(422, 'El horario seleccionado está inactivo.');
+            throw new DomainException('El horario seleccionado está inactivo.', DomainException::UNPROCESSABLE);
         }
 
         $assignedVehicle = $this->vehicleRepository->find($assignmentData['vehicle_id']);
         if (!in_array($assignedVehicle->status, ['active', 'maintenance'], true) || $assignedVehicle->trashed()) {
-            abort(422, 'El vehículo seleccionado no está disponible.');
+            throw new DomainException('El vehículo seleccionado no está disponible.', DomainException::UNPROCESSABLE);
+        }
+
+        if ($this->assignmentRepository->userHasActiveAssignment($driverUser->id, $ignoreAssignmentId)) {
+            throw new DomainException('El conductor ya tiene una asignación activa.', DomainException::UNPROCESSABLE);
         }
 
         if ($this->assignmentRepository->isVehicleAssigned($assignedVehicle->id, $ignoreAssignmentId)) {
-            abort(422, 'El vehículo ya tiene una asignación activa.');
+            throw new DomainException('El vehículo ya tiene una asignación activa.', DomainException::UNPROCESSABLE);
         }
     }
 }

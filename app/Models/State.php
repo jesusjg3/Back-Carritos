@@ -14,6 +14,10 @@ class State extends Model
     const FINISHED = 3;
     const STARTED = 4;
     const CANCELLED = 5;
+    const EXPIRED = 6;
+
+    // Total requests a passenger gets (original + automatic retries) before the request expires.
+    const MAX_REQUEST_ATTEMPTS = 3;
 
     protected $fillable = [
         'state_name',

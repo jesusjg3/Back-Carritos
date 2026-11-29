@@ -118,6 +118,11 @@ class UserRepository
         return User::with('rol')->findOrFail($id);
     }
 
+    public function findManyWithRole(array $userIds)
+    {
+        return User::with('rol')->whereIn('id', $userIds)->get();
+    }
+
     public function findByEmail($email)
     {
         return User::where('email', $email)->with('rol')->first();
