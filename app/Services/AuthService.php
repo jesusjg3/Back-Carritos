@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Exceptions\DomainException;
 use App\Repositories\UserRepository;
 use App\Repositories\AssignmentRepository;
 use App\Models\Rol;
@@ -13,9 +14,18 @@ class AuthService
     protected UserRepository $userRepo;
     protected AssignmentRepository $assignmentRepo;
     protected LocationService $locationService;
+    protected DriverAccessService $driverAccess;
+    protected DisconnectService $disconnectService;
 
-    public function __construct(UserRepository $userRepo, AssignmentRepository $assignmentRepo, LocationService $locationService)
-    {
+    public function __construct(
+        UserRepository $userRepo,
+        AssignmentRepository $assignmentRepo,
+        LocationService $locationService,
+        DriverAccessService $driverAccess,
+        DisconnectService $disconnectService
+    ) {
+        $this->disconnectService = $disconnectService;
+        $this->driverAccess = $driverAccess;
         $this->userRepo = $userRepo;
         $this->assignmentRepo = $assignmentRepo;
         $this->locationService = $locationService;
@@ -26,71 +36,23 @@ class AuthService
         $credentials = ['email' => $email, 'password' => $password];
 
         if (!$token = auth('api')->attempt($credentials)) {
-            throw new \Exception('Las credenciales proporcionadas son inválidas.');
+            throw new DomainException('Las credenciales proporcionadas son inválidas.', DomainException::UNAUTHENTICATED);
         }
 
         $user = auth('api')->user();
 
-        if (!$user->is_active) {
+        $isDriver = $user->rol?->rol_name === Rol::DRIVER;
+        $assignment = $isDriver ? $this->assignmentRepo->getActiveAssignmentByUserId($user->id) : null;
+
+        // We do NOT block login if vehicle is in maintenance (handled by respondWithToken).
+        $denial = $this->driverAccess->denialFor($user, $assignment, true);
+        if ($denial) {
             auth('api')->logout();
-            throw new \Exception('Su cuenta ha sido desactivada.');
+            throw new DomainException($denial['message'], DomainException::UNAUTHENTICATED);
         }
 
-        $assignment = null;
-        // Validate driver constraints
-        if ($user->rol && $user->rol->rol_name === 'conductor') {
-            $assignment = $this->assignmentRepo->getActiveAssignmentByUserId($user->id);
-
-            if (!$assignment) {
-                auth('api')->logout();
-                throw new \Exception('No tienes un perfil de conductor asignado.');
-            }
-
-            if (!$assignment->is_active) {
-                auth('api')->logout();
-                throw new \Exception('Tu perfil de conductor se encuentra inactivo.');
-            }
-
-            if (!$assignment->shift) {
-                auth('api')->logout();
-                throw new \Exception('No tienes un horario asignado.');
-            }
-
-            // Check if shift is active
-            if ($assignment->shift && !$assignment->shift->is_active) {
-                auth('api')->logout();
-                throw new \Exception('Tu horario asignado se encuentra inactivo.');
-            }
-
-            if ($assignment->vehicle && $assignment->vehicle->status === 'inactive') {
-                auth('api')->logout();
-                throw new \Exception('Tu vehículo asignado se encuentra inactivo.');
-            }
-
-            // We do NOT block login if vehicle is in maintenance anymore
-            // (Handled by respondWithToken)
-
-            $hasActiveEvent = $assignment->events->isNotEmpty();
-
-            if ($assignment->shift && !$hasActiveEvent) {
-                $now = \Carbon\Carbon::now();
-                $startTime = \Carbon\Carbon::parse($assignment->shift->start_time);
-                $endTime = \Carbon\Carbon::parse($assignment->shift->end_time);
-
-                if ($endTime->lessThan($startTime)) {
-                    // Shift spans across midnight
-                    if (!$now->between($startTime, $now->copy()->endOfDay()) && 
-                        !$now->between($now->copy()->startOfDay(), $endTime)) {
-                        auth('api')->logout();
-                        throw new \Exception('No te encuentras dentro de tu horario asignado.');
-                    }
-                } else {
-                    if (!$now->between($startTime, $endTime)) {
-                        auth('api')->logout();
-                        throw new \Exception('No te encuentras dentro de tu horario asignado.');
-                    }
-                }
-            }
+        if ($isDriver) {
+            $this->disconnectService->clearOnLogin($user->id);
         }
 
         $response = $this->respondWithToken($token, $user, $assignment);
@@ -174,11 +136,11 @@ class AuthService
         $user = auth('api')->user();
 
         if (!$user) {
-            throw new \Exception('Usuario no autenticado.');
+            throw new DomainException('Usuario no autenticado.', DomainException::UNAUTHENTICATED);
         }
 
         if (!$user->is_active) {
-            throw new \Exception('Su cuenta ha sido desactivada.');
+            throw new DomainException('Su cuenta ha sido desactivada.', DomainException::UNAUTHENTICATED);
         }
 
         if (!$user->relationLoaded('rol')) {
@@ -222,7 +184,7 @@ class AuthService
         $user = auth('api')->user();
 
         if (!$user || !$user->is_active) {
-            throw new \Exception('Su cuenta ha sido desactivada.');
+            throw new DomainException('Su cuenta ha sido desactivada.', DomainException::UNAUTHENTICATED);
         }
 
         $token = auth('api')->refresh();

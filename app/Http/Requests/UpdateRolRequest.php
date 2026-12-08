@@ -14,7 +14,7 @@ class UpdateRolRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'rol_name' => 'required|string|max:255|unique:rols,rol_name,' . $this->route('id'),
+            'rol_name' => 'required|string|max:255|unique:rols,rol_name,' . $this->route('rol'),
         ];
     }
 

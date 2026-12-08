@@ -16,6 +16,8 @@ class User extends Authenticatable implements JWTSubject
     /** @use HasFactory<\Database\Factories\UserFactory> */
     use HasFactory, Notifiable, SoftDeletes;
 
+    public const SUPER_ADMIN_ID = 1;
+
     /**
      * The attributes that are mass assignable.
      *
@@ -68,24 +70,19 @@ class User extends Authenticatable implements JWTSubject
         return $this->hasOne(UserRating::class);
     }
 
-    public function TripsAsPassengers()
-    {
-        return $this->hasMany(Trip::class, 'passenger_id');
-    }
-
-    public function TripsAsDrivers()
-    {
-        return $this->hasMany(Trip::class, 'driver_id');
-    }
-
     public function permissions()
     {
         return $this->belongsToMany(Permission::class, 'user_permissions');
     }
 
+    public function isSuperAdmin(): bool
+    {
+        return $this->id === self::SUPER_ADMIN_ID;
+    }
+
     public function hasPermission(string $permissionName): bool
     {
-        if ($this->id === 1) {
+        if ($this->isSuperAdmin()) {
             return true;
         }
 

@@ -2,6 +2,7 @@
 
 namespace App\Repositories;
 
+use App\Exceptions\DomainException;
 use App\Models\Rol;
 
 class RolRepository
@@ -38,7 +39,7 @@ class RolRepository
     {
         $rol = Rol::findOrFail($id);
         if ($rol->users()->exists()) {
-            abort(422, 'No se puede eliminar el rol porque tiene usuarios asignados.');
+            throw new DomainException('No se puede eliminar el rol porque tiene usuarios asignados.', DomainException::UNPROCESSABLE);
         }
         return $rol->delete();
     }

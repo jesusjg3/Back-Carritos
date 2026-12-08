@@ -1,0 +1,93 @@
+version: "3.9"
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    depends_on:
+      - db
+      - redis
+    command: php artisan serve --host=0.0.0.0 --port=8000
+
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: carritos
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: secret
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  # Same image as the app, so the worker and the scheduler run the same code and read the same .env.
+  queue:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    depends_on:
+      - db
+      - redis
+    command: php artisan queue:work --tries=3 --max-time=3600
+
+  # Runs trips:cancel-expired every minute (see routes/console.php).
+  scheduler:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    depends_on:
+      - db
+      - redis
+    command: php artisan schedule:work
+
+  reverb:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    ports:
+      - "8080:8080"
+    depends_on:
+      - redis
+    command: php artisan reverb:start --host=0.0.0.0 --port=8080
+
+volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  reverb:
+    image: laravelreverb/reverb:latest
+    environment:
+      REVERB_HOST: reverb
+      REVERB_PORT: 8080
+      REVERB_APP_ID: app-id
+      REVERB_APP_KEY: app-key
+      REVERB_APP_SECRET: app-secret
+    ports:
+      - "8080:8080"
+    depends_on:
+      - redis
+
+
+
+volumes:
+  pgdata:

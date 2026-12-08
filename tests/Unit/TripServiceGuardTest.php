@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Repositories\AssignmentRepository;
 use App\Repositories\TripRepository;
 use App\Services\ExpoPushService;
+use App\Services\LocationService;
 use App\Services\StatesService;
 use App\Services\TripService;
 use Illuminate\Support\Facades\DB;
@@ -82,6 +83,7 @@ class TripServiceGuardTest extends TestCase
             Mockery::mock(AssignmentRepository::class),
             Mockery::mock(StatesService::class),
             Mockery::mock(ExpoPushService::class),
+            Mockery::mock(LocationService::class),
         );
     }
 

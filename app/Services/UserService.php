@@ -2,6 +2,8 @@
 
 namespace App\Services;
 
+use App\Exceptions\DomainException;
+use App\Models\User;
 use App\Repositories\UserRepository;
 use App\Repositories\RolRepository;
 use Illuminate\Support\Facades\Hash;
@@ -11,11 +13,37 @@ class UserService
 {
     protected UserRepository $userRepo;
     protected RolRepository $rolRepo;
+    protected SessionRevocationService $sessionRevocation;
 
-    public function __construct(UserRepository $userRepo, RolRepository $rolRepo)
+    public function __construct(UserRepository $userRepo, RolRepository $rolRepo, SessionRevocationService $sessionRevocation)
     {
         $this->userRepo = $userRepo;
         $this->rolRepo = $rolRepo;
+        $this->sessionRevocation = $sessionRevocation;
+    }
+
+    private function revokeDisabledAccount(User $user): void
+    {
+        $this->sessionRevocation->revokeUser(
+            $user,
+            DriverAccessService::CODE_ACCOUNT_INACTIVE,
+            DriverAccessService::MESSAGE_ACCOUNT_INACTIVE
+        );
+    }
+
+    private function assertCanBeDeactivated(User $user, array $data): void
+    {
+        $isDeactivating = $user->is_active && array_key_exists('is_active', $data) && !$data['is_active'];
+        if ($isDeactivating) {
+            $this->sessionRevocation->assertNoTripInProgress($user->id);
+        }
+    }
+
+    private function revokeIfDeactivated(User $before, User $after): void
+    {
+        if ($before->is_active && !$after->is_active) {
+            $this->revokeDisabledAccount($after);
+        }
     }
 
     public function listUsers(int $perPage = 10, ?string $search = null, ?int $roleId = null, ?string $status = null, ?string $roleName = null)
@@ -28,7 +56,7 @@ class UserService
         $driverRole = $this->rolRepo->findByName('conductor');
 
         if (!$driverRole) {
-            throw new \Exception('El rol de conductor no existe.');
+            throw new DomainException('El rol de conductor no existe.');
         }
 
         $user = $this->userRepo->create([
@@ -47,7 +75,7 @@ class UserService
         $passengerRole = $this->rolRepo->findByName('pasajero');
 
         if (!$passengerRole) {
-            throw new \Exception('El rol de pasajero no existe.');
+            throw new DomainException('El rol de pasajero no existe.');
         }
 
         $user = $this->userRepo->create([
@@ -67,7 +95,7 @@ class UserService
             $adminRole = $this->rolRepo->findByName('admin');
 
             if (!$adminRole) {
-                throw new \Exception('El rol de administrador no existe.');
+                throw new DomainException('El rol de administrador no existe.');
             }
 
             $user = $this->userRepo->create([
@@ -89,16 +117,22 @@ class UserService
     public function toggleUserStatus(int $id, ?int $actingUserId = null)
     {
         if ($actingUserId === $id) {
-            throw new \Exception('No puedes desactivar tu propia cuenta.');
+            throw new DomainException('No puedes desactivar tu propia cuenta.');
         }
-        if ($id === 1) {
-            throw new \Exception('No se puede alterar el estado del Super Administrador.');
+        if ($id === User::SUPER_ADMIN_ID) {
+            throw new DomainException('No se puede alterar el estado del Super Administrador.');
         }
         $user = $this->userRepo->find($id);
         if ($user->rol?->rol_name === 'admin') {
-            throw new \Exception('Las cuentas administrativas requieren permisos de administrador.');
+            throw new DomainException('Las cuentas administrativas requieren permisos de administrador.');
         }
-        return $this->userRepo->toggleStatus($id);
+        if ($user->is_active) {
+            $this->sessionRevocation->assertNoTripInProgress($id);
+        }
+
+        $toggledUser = $this->userRepo->toggleStatus($id);
+        $this->revokeIfDeactivated($user, $toggledUser);
+        return $toggledUser;
     }
 
     public function updateUser(int $id, array $data)
@@ -106,7 +140,7 @@ class UserService
         return DB::transaction(function () use ($id, $data) {
             $target = $this->userRepo->find($id);
             if ($target->rol?->rol_name === 'admin') {
-                throw new \Exception('Las cuentas administrativas requieren permisos de administrador.');
+                throw new DomainException('Las cuentas administrativas requieren permisos de administrador.');
             }
 
             $allowedFields = ['name', 'email', 'password', 'is_active'];
@@ -116,7 +150,9 @@ class UserService
                 $updateData['password'] = Hash::make($updateData['password']);
             }
 
+            $this->assertCanBeDeactivated($target, $updateData);
             $updatedUser = $this->userRepo->update($id, $updateData);
+            $this->revokeIfDeactivated($target, $updatedUser);
 
             return [
                 'id' => $updatedUser->id,
@@ -133,13 +169,13 @@ class UserService
     public function updateAdmin(int $id, array $data)
     {
         return DB::transaction(function () use ($id, $data) {
-            if ($id === 1) {
-                throw new \Exception('No se puede modificar la cuenta del Super Administrador.');
+            if ($id === User::SUPER_ADMIN_ID) {
+                throw new DomainException('No se puede modificar la cuenta del Super Administrador.');
             }
 
             $admin = $this->userRepo->find($id);
             if ($admin->rol?->rol_name !== 'admin') {
-                throw new \Exception('La cuenta seleccionada no es administrativa.');
+                throw new DomainException('La cuenta seleccionada no es administrativa.');
             }
 
             $updateData = array_intersect_key($data, array_flip(['name', 'email', 'password', 'is_active']));
@@ -148,6 +184,7 @@ class UserService
             }
 
             $updatedAdmin = $this->userRepo->update($id, $updateData);
+            $this->revokeIfDeactivated($admin, $updatedAdmin);
             if (array_key_exists('permissions', $data)) {
                 $updatedAdmin->permissions()->sync($data['permissions'] ?? []);
             }
@@ -167,50 +204,57 @@ class UserService
 
     public function toggleAdminStatus(int $id, ?int $actingUserId = null)
     {
-        if ($actingUserId === $id || $id === 1) {
-            throw new \Exception('No se puede alterar esta cuenta administrativa.');
+        if ($actingUserId === $id || $id === User::SUPER_ADMIN_ID) {
+            throw new DomainException('No se puede alterar esta cuenta administrativa.');
         }
 
         $admin = $this->userRepo->find($id);
         if ($admin->rol?->rol_name !== 'admin') {
-            throw new \Exception('La cuenta seleccionada no es administrativa.');
+            throw new DomainException('La cuenta seleccionada no es administrativa.');
         }
 
-        return $this->userRepo->toggleStatus($id);
+        $toggledAdmin = $this->userRepo->toggleStatus($id);
+        $this->revokeIfDeactivated($admin, $toggledAdmin);
+        return $toggledAdmin;
     }
 
     public function deleteAdmin(int $id, ?int $actingUserId = null)
     {
-        if ($actingUserId === $id || $id === 1) {
-            throw new \Exception('No se puede eliminar esta cuenta administrativa.');
+        if ($actingUserId === $id || $id === User::SUPER_ADMIN_ID) {
+            throw new DomainException('No se puede eliminar esta cuenta administrativa.');
         }
 
         $admin = $this->userRepo->find($id);
         if ($admin->rol?->rol_name !== 'admin') {
-            throw new \Exception('La cuenta seleccionada no es administrativa.');
+            throw new DomainException('La cuenta seleccionada no es administrativa.');
         }
 
-        return $this->userRepo->delete($id);
+        $deleted = $this->userRepo->delete($id);
+        $this->revokeDisabledAccount($admin);
+        return $deleted;
     }
 
     public function deleteUser(int $id, ?int $actingUserId = null)
     {
         if ($actingUserId === $id) {
-            throw new \Exception('No puedes eliminar tu propia cuenta.');
+            throw new DomainException('No puedes eliminar tu propia cuenta.');
         }
-        if ($id === 1) {
-            throw new \Exception('No se puede eliminar la cuenta del Super Administrador.');
+        if ($id === User::SUPER_ADMIN_ID) {
+            throw new DomainException('No se puede eliminar la cuenta del Super Administrador.');
         }
 
         $user = $this->userRepo->find($id);
         if ($user->rol?->rol_name === 'admin') {
-            throw new \Exception('Las cuentas administrativas requieren permisos de administrador.');
+            throw new DomainException('Las cuentas administrativas requieren permisos de administrador.');
         }
         if ($user->assignment()->exists()) {
-            throw new \Exception('No se puede eliminar el usuario porque tiene una asignación de conductor.');
+            throw new DomainException('No se puede eliminar el usuario porque tiene una asignación de conductor.');
         }
 
+        $this->sessionRevocation->assertNoTripInProgress($id);
+
         $this->userRepo->delete($id);
+        $this->revokeDisabledAccount($user);
         return true;
     }
 }

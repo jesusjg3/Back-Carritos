@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Repositories\DestinationRepository;
+use App\Support\PaginationLimit;
 
 class DestinationService
 {
@@ -25,28 +26,34 @@ class DestinationService
 
     public function listDestinations(array $filters, $user = null)
     {
-        if (isset($filters['only_active']) && filter_var($filters['only_active'], FILTER_VALIDATE_BOOLEAN)) {
+        $wantsOnlyActive = isset($filters['only_active']) && filter_var($filters['only_active'], FILTER_VALIDATE_BOOLEAN);
+
+        // The public list must never expose inactive or soft-deleted destinations.
+        if ($wantsOnlyActive || !$this->canManageDestinations($user)) {
             return $this->destinationRepo->all();
         }
 
         if (isset($filters['per_page'])) {
-            $perPage = (int) $filters['per_page'];
-            $search = $filters['search'] ?? null;
-            $status = $filters['status'] ?? null;
-
-            return $this->destinationRepo->paginateAdminDestinations($perPage, $search, $status);
+            return $this->destinationRepo->paginateAdminDestinations(
+                PaginationLimit::clamp((int) $filters['per_page']),
+                $filters['search'] ?? null,
+                $filters['status'] ?? null
+            );
         }
 
-        if ($user && $user->rol_id === 1) {
-            return $this->destinationRepo->allIncludeInactive();
-        }
-
-        return $this->destinationRepo->all();
+        return $this->destinationRepo->allIncludeInactive();
     }
 
-    public function getDestinationById(int $id)
+    public function getDestinationById(int $id, $user = null)
     {
-        return $this->destinationRepo->find($id);
+        return $this->canManageDestinations($user)
+            ? $this->destinationRepo->find($id)
+            : $this->destinationRepo->findActive($id);
+    }
+
+    private function canManageDestinations($user): bool
+    {
+        return $user && $user->hasPermission('manage_destinations');
     }
 
     public function createDestination(array $data)

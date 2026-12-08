@@ -25,7 +25,7 @@ Route::get('/destinations', [DestinationController::class, 'index']);
 Route::get('/destinations/{id}', [DestinationController::class, 'show']);
 Route::post('/check-email', [AuthController::class, 'checkEmail'])->middleware('throttle:10,1');
 Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:5,1');
-Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:5,1')->name('login');
+Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:login')->name('login');
 
 // Authenticated
 Route::middleware('auth:api')->group(function () {
@@ -134,7 +134,7 @@ Route::middleware('auth:api')->group(function () {
             Route::post('/trips/request', [TripController::class, 'request'])->middleware('throttle:5,1');
         });
 
-        Route::middleware('role:conductor')->group(function () {
+        Route::middleware(['role:conductor', 'driver_access'])->group(function () {
             Route::post('/trips/{id}/accept', [TripController::class, 'accept']);
             Route::post('/trips/{id}/accept-passenger', [TripController::class, 'acceptPassenger']);
             Route::post('/trips/{id}/start', [TripController::class, 'start']);
@@ -164,11 +164,13 @@ Route::middleware('auth:api')->group(function () {
             Route::post('/admin/driver/{id}/reject-disconnect', [DriverLocationController::class, 'rejectDisconnect']);
         });
 
-        Route::middleware('role:conductor')->group(function () {
+        Route::middleware(['role:conductor', 'driver_access'])->group(function () {
             Route::post('/driver/location', [DriverLocationController::class, 'updateDriverLocation']);
-            Route::post('/driver/offline', [DriverLocationController::class, 'setDriverOffline']);
             Route::post('/driver/request-disconnect', [DriverLocationController::class, 'requestDisconnect']);
         });
+        // Going offline must always be possible, even right after the driver's assignment, shift or vehicle was
+        // deactivated: it is the app's last call when a session is revoked, and refusing it only produces errors.
+        Route::post('/driver/offline', [DriverLocationController::class, 'setDriverOffline'])->middleware('role:conductor');
         Route::middleware('role:pasajero')->group(function () {
             Route::get('/drivers/nearby', [DriverLocationController::class, 'getNearbyDrivers']);
         });

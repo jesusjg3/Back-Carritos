@@ -34,8 +34,8 @@ class PermissionSeeder extends Seeder
             Permission::updateOrCreate(['name' => $perm['name']], $perm);
         }
 
-        // Asignar todos los permisos al usuario superadmin (asumimos id = 1)
-        $superAdmin = User::find(1);
+        // Asignar todos los permisos al usuario superadmin 
+        $superAdmin = User::find(User::SUPER_ADMIN_ID);
         if ($superAdmin) {
             $allPermissionIds = Permission::pluck('id')->toArray();
             $superAdmin->permissions()->sync($allPermissionIds);

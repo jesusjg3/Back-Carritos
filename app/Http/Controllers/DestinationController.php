@@ -27,7 +27,7 @@ class DestinationController extends Controller
 
     public function show(int $id): JsonResponse
     {
-        $destination = $this->destinationService->getDestinationById($id);
+        $destination = $this->destinationService->getDestinationById($id, auth('api')->user());
         return response()->json($destination);
     }
 
@@ -56,15 +56,11 @@ class DestinationController extends Controller
 
     public function toggleStatus(int $id): JsonResponse
     {
-        try {
-            $destination = $this->destinationService->toggleDestinationStatus($id);
-            AuditLog::record('destination.status_toggled', $destination, [], $destination->toArray());
-            return response()->json([
-                'message' => 'Estado del destino actualizado',
-                'destination' => $destination
-            ]);
-        } catch (\Exception $e) {
-            return response()->json(['error' => $e->getMessage()], 400);
-        }
+        $destination = $this->destinationService->toggleDestinationStatus($id);
+        AuditLog::record('destination.status_toggled', $destination, [], $destination->toArray());
+        return response()->json([
+            'message' => 'Estado del destino actualizado',
+            'destination' => $destination
+        ]);
     }
 }

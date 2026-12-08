@@ -17,7 +17,6 @@ class DatabaseSeeder extends Seeder
     {
         $this->call([
             RolSeeder::class,
-            PermissionSeeder::class,
             StateSeeder::class,
             DestinationSeeder::class,
             VehicleSeeder::class,
@@ -62,6 +61,8 @@ class DatabaseSeeder extends Seeder
         // 2. Ahora sí, generar la data de prueba (que tomará los IDs a partir del 4)
         $this->call([
             DummyDataSeeder::class,
+            // Runs after the users exist: it grants permissions to the seeded super admin.
+            PermissionSeeder::class,
         ]);
     }
 }

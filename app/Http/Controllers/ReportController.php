@@ -2,12 +2,15 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Requests\ReportFilterRequest;
 use App\Services\ReportService;
+use App\Support\PaginationLimit;
 use Illuminate\Http\JsonResponse;
-use Illuminate\Http\Request;
 
 class ReportController extends Controller
 {
+    private const CSV_FORMULA_PREFIXES = ['=', '+', '-', '@', "\t", "\r"];
+
     protected ReportService $reportService;
 
     public function __construct(ReportService $reportService)
@@ -15,10 +18,10 @@ class ReportController extends Controller
         $this->reportService = $reportService;
     }
 
-    public function driversSummary(Request $request): JsonResponse
+    public function driversSummary(ReportFilterRequest $request): JsonResponse
     {
         $search = $request->query('search');
-        $perPage = $request->has('per_page') ? $request->integer('per_page') : null;
+        $perPage = $request->has('per_page') ? PaginationLimit::fromRequest($request) : null;
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
         
@@ -26,10 +29,10 @@ class ReportController extends Controller
         return response()->json($summary);
     }
 
-    public function passengersSummary(Request $request): JsonResponse
+    public function passengersSummary(ReportFilterRequest $request): JsonResponse
     {
         $search = $request->query('search');
-        $perPage = $request->has('per_page') ? $request->integer('per_page') : null;
+        $perPage = $request->has('per_page') ? PaginationLimit::fromRequest($request) : null;
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
         
@@ -37,10 +40,10 @@ class ReportController extends Controller
         return response()->json($summary);
     }
 
-    public function routesDetailsSummary(Request $request): JsonResponse
+    public function routesDetailsSummary(ReportFilterRequest $request): JsonResponse
     {
         $search = $request->query('search');
-        $perPage = $request->has('per_page') ? $request->integer('per_page') : null;
+        $perPage = $request->has('per_page') ? PaginationLimit::fromRequest($request) : null;
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
         
@@ -51,7 +54,7 @@ class ReportController extends Controller
     /**
      * Resumen de demanda por destinos (frecuencia de viajes completados).
      */
-    public function destinationsSummary(Request $request): JsonResponse
+    public function destinationsSummary(ReportFilterRequest $request): JsonResponse
     {
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
@@ -62,7 +65,7 @@ class ReportController extends Controller
     /**
      * Resumen de viajes completados por hora del día (0-23).
      */
-    public function hourlySummary(Request $request): JsonResponse
+    public function hourlySummary(ReportFilterRequest $request): JsonResponse
     {
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
@@ -73,7 +76,7 @@ class ReportController extends Controller
     /**
      * Resumen de demanda de viajes por día de la semana (1 = Lunes, 7 = Domingo).
      */
-    public function dailySummary(Request $request): JsonResponse
+    public function dailySummary(ReportFilterRequest $request): JsonResponse
     {
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
@@ -84,7 +87,7 @@ class ReportController extends Controller
     /**
      * Distribución de puntuaciones (estrellas de 1 a 5) y comentarios recientes.
      */
-    public function ratingsDistribution(Request $request): JsonResponse
+    public function ratingsDistribution(ReportFilterRequest $request): JsonResponse
     {
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
@@ -95,7 +98,7 @@ class ReportController extends Controller
     /**
      * Tiempos promedio de viaje y frecuencia agrupados por rutas comunes.
      */
-    public function routesPerformance(Request $request): JsonResponse
+    public function routesPerformance(ReportFilterRequest $request): JsonResponse
     {
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
@@ -106,7 +109,7 @@ class ReportController extends Controller
     /**
      * Resumen consolidado de todas las métricas de reportes en una sola consulta con caché.
      */
-    public function allSummary(Request $request): JsonResponse
+    public function allSummary(ReportFilterRequest $request): JsonResponse
     {
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
@@ -117,7 +120,7 @@ class ReportController extends Controller
     /**
      * Estadísticas generales del sistema para el Dashboard.
      */
-    public function dashboardStats(Request $request): JsonResponse
+    public function dashboardStats(ReportFilterRequest $request): JsonResponse
     {
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
@@ -125,7 +128,7 @@ class ReportController extends Controller
         return response()->json($summary);
     }
 
-    public function tripsCoordinates(Request $request): JsonResponse
+    public function tripsCoordinates(ReportFilterRequest $request): JsonResponse
     {
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
@@ -148,7 +151,7 @@ class ReportController extends Controller
             fputs($file, "\xEF\xBB\xBF");
             fputcsv($file, $columns);
             foreach ($data as $row) {
-                fputcsv($file, $row);
+                fputcsv($file, array_map([$this, 'neutralizeCsvFormula'], $row));
             }
             fclose($file);
         };
@@ -156,7 +159,19 @@ class ReportController extends Controller
         return response()->stream($callback, 200, $headers);
     }
 
-    public function exportDriversReport(Request $request)
+    /**
+     * A cell starting with a formula character is executed by spreadsheet software; the leading quote turns it into text.
+     */
+    private function neutralizeCsvFormula(mixed $cell): mixed
+    {
+        if (is_string($cell) && $cell !== '' && in_array($cell[0], self::CSV_FORMULA_PREFIXES, true)) {
+            return "'" . $cell;
+        }
+
+        return $cell;
+    }
+
+    public function exportDriversReport(ReportFilterRequest $request)
     {
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
@@ -186,7 +201,7 @@ class ReportController extends Controller
         return $this->streamCsv('reporte_conductores.csv', $columns, $data);
     }
 
-    public function exportPassengersReport(Request $request)
+    public function exportPassengersReport(ReportFilterRequest $request)
     {
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');
@@ -213,7 +228,7 @@ class ReportController extends Controller
         return $this->streamCsv('reporte_pasajeros.csv', $columns, $data);
     }
 
-    public function exportRoutesReport(Request $request)
+    public function exportRoutesReport(ReportFilterRequest $request)
     {
         $startDate = $request->query('start_date');
         $endDate = $request->query('end_date');

@@ -12,6 +12,7 @@ use Illuminate\Contracts\Broadcasting\ShouldBroadcastNow;
 use Illuminate\Foundation\Events\Dispatchable;
 use Illuminate\Queue\SerializesModels;
 use App\Repositories\TripRepository;
+use App\Support\TripPassengerPayload;
 
 class TripAccepted implements ShouldBroadcastNow
 {
@@ -51,6 +52,9 @@ class TripAccepted implements ShouldBroadcastNow
     {
         // Cargar relaciones necesarias para el frontend
         $this->trip->load(['state']);
+        $driverLocation = $this->trip->driver_id
+            ? app(TripRepository::class)->getDriverLocation($this->trip->driver_id)
+            : null;
 
         return [
             'trip' => [
@@ -59,11 +63,10 @@ class TripAccepted implements ShouldBroadcastNow
                 'driver' => $this->trip->driver ? [
                     'id' => $this->trip->driver->id,
                     'name' => $this->trip->driver->name,
-                    'email' => $this->trip->driver->email,
                     'rating' => $this->trip->driver->ratingProfile->score ?? 5.0,
                     'score' => $this->trip->driver->ratingProfile->score ?? 5.0,
-                    'latitude' => app(TripRepository::class)->getDriverLocation($this->trip->driver_id)['latitude'] ?? null,
-                    'longitude' => app(TripRepository::class)->getDriverLocation($this->trip->driver_id)['longitude'] ?? null,
+                    'latitude' => $driverLocation['latitude'] ?? null,
+                    'longitude' => $driverLocation['longitude'] ?? null,
                     // Agregar más campos si es necesario (foto, placa, etc.)
                 ] : null,
                 'origin' => [
@@ -76,18 +79,7 @@ class TripAccepted implements ShouldBroadcastNow
                     'lng' => $this->trip->destination_lng,
                     'address' => $this->trip->destination_address
                 ],
-                'passengers' => $this->trip->passengers->map(function ($p) {
-                    return [
-                        'id' => $p->id,
-                        'name' => $p->name,
-                        'phone' => $p->phone,
-                        'status' => $p->pivot->status,
-                        'pickup_lat' => $p->pivot->pickup_lat,
-                        'pickup_lng' => $p->pivot->pickup_lng,
-                        'pickup_address' => $p->pivot->pickup_address,
-                        'passengers_count' => $p->pivot->passengers_count,
-                    ];
-                })
+                'passengers' => TripPassengerPayload::forRiders($this->trip->passengers),
             ]
         ];
     }

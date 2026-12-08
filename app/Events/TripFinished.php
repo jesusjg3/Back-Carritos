@@ -55,7 +55,6 @@ class TripFinished implements ShouldBroadcastNow
                 'driver' => $this->trip->driver ? [
                     'id' => $this->trip->driver->id,
                     'name' => $this->trip->driver->name,
-                    'email' => $this->trip->driver->email,
                 ] : null,
                 'origin' => [
                     'lat' => $this->trip->origin_lat,

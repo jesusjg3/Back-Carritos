@@ -5,14 +5,16 @@ namespace App\Repositories;
 use App\Models\Trip;
 use App\Models\TripPassenger;
 use App\Models\State;
+use App\Models\User;
 use App\Models\DriverLocation;
+use App\Services\LocationService;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 class TripRepository
 {
-    public function __construct()
-    {
-    }
+    private const BUSY_DRIVER_IDS_KEY = 'trips.busy_driver_ids';
+    private const BUSY_DRIVER_IDS_TTL_SECONDS = 5;
 
     public function all()
     {
@@ -48,8 +50,8 @@ class TripRepository
         }
 
         if ($stateName) {
-            $query->whereHas('state', function ($q) use ($stateName) {
-                $q->where('state_name', $stateName);
+            $query->whereHas('state', function ($stateQuery) use ($stateName) {
+                $stateQuery->where('state_name', $stateName);
             });
         }
 
@@ -63,12 +65,9 @@ class TripRepository
         return Trip::findOrFail($id);
     }
 
-    public function getStats(?string $search = null): array
+    public function getStats(): array
     {
-        $baseCountQuery = Trip::query();
-
-
-        $counts = (clone $baseCountQuery)
+        $counts = Trip::query()
             ->join('states', 'trips.state_id', '=', 'states.id')
             ->selectRaw("
                 COUNT(*) as total_registrados,
@@ -97,9 +96,24 @@ class TripRepository
 
     public function getByPassenger(int $passengerId, int $perPage = 15)
     {
-        return Trip::whereHas('passengers', function($q) use ($passengerId) {
-            $q->where('users.id', $passengerId);
+        return Trip::whereHas('passengers', function ($passengerQuery) use ($passengerId) {
+            $passengerQuery->where('users.id', $passengerId);
         })->orderByDesc('created_at')->paginate($perPage);
+    }
+
+    public function userTookPartInTrip(int $tripId, int $userId): bool
+    {
+        return Trip::whereKey($tripId)
+            ->where(function ($participantQuery) use ($userId) {
+                $participantQuery->where('driver_id', $userId)
+                    ->orWhereHas('passengers', fn ($passengerQuery) => $passengerQuery->where('users.id', $userId));
+            })
+            ->exists();
+    }
+
+    public function lockUser(int $userId): void
+    {
+        User::whereKey($userId)->lockForUpdate()->first();
     }
 
     public function findLocked(int $id): Trip
@@ -120,39 +134,34 @@ class TripRepository
 
     public function getDriverLocation(int $driverId): ?array
     {
-        $location = \Illuminate\Support\Facades\Cache::get("driver.location.{$driverId}") ?? \Illuminate\Support\Facades\Cache::get("drivers.live.{$driverId}");
-        
-        // La clave actual que usa el LocationController es driverLocationKey($driverId)
-        // que es driver.location.{id} o drivers.live.{id}
-        
-        if (is_array($location) && isset($location['latitude'])) {
-            return $location;
-        }
-        
-        return null;
+        $location = Cache::get(LocationService::getDriverLocationKey($driverId));
+
+        return is_array($location) && isset($location['latitude']) ? $location : null;
     }
 
-    public function findActiveTripsForRoute(string $destinationAddress, int $availableSeatsRequired = 1, ?int $excludePassengerId = null)
+    /**
+     * Started trips with room for the requested seats. Proximity of the destination is decided by the caller.
+     */
+    public function findActiveTripsForRoute(int $availableSeatsRequired = 1, ?int $excludePassengerId = null)
     {
         $query = Trip::select('trips.*')
             ->join('assignments', function ($join) {
                 $join->on('trips.driver_id', '=', 'assignments.user_id')
-                     ->where('assignments.is_active', true);
+                     ->where('assignments.is_active', true)
+                     ->whereNull('assignments.deleted_at');
             })
             ->join('vehicles', 'assignments.vehicle_id', '=', 'vehicles.id')
-            ->whereIn('trips.state_id', [State::STARTED])
-            ->where('trips.destination_address', $destinationAddress)
+            ->where('trips.state_id', State::STARTED)
             // Filtramos aquellos viajes donde el número de asientos ocupados más los que pide el nuevo no exceda la capacidad del vehículo
             ->whereRaw('COALESCE((SELECT SUM(passengers_count) FROM trip_passengers tp WHERE tp.trip_id = trips.id AND tp.status NOT IN (\'cancelled\', \'dropped_off\')), 0) + ? <= vehicles.capacity', [$availableSeatsRequired])
-            ->orderBy('trips.created_at', 'desc')
-            ->lockForUpdate();
+            ->orderBy('trips.created_at', 'desc');
 
         if ($excludePassengerId) {
-            $query->whereNotIn('trips.id', function($q) use ($excludePassengerId) {
-                $q->select('trip_id')
+            $query->whereNotIn('trips.id', function ($subQuery) use ($excludePassengerId) {
+                $subQuery->select('trip_id')
                   ->from('trip_passengers')
                   ->where('passenger_id', $excludePassengerId)
-                  ->where('status', 'cancelled');
+                  ->where('status', TripPassenger::STATUS_CANCELLED);
             });
         }
 
@@ -255,11 +264,21 @@ class TripRepository
             ->first();
     }
 
+    /**
+     * Cached because every driver ping asks for it; TripObserver forgets it on any trip change.
+     */
     public function getBusyDriverIds(): array
     {
-        return Trip::whereIn('state_id', [State::ACCEPTED, State::STARTED])
-            ->whereNotNull('driver_id')
-            ->pluck('driver_id')
-            ->toArray();
+        return Cache::remember(self::BUSY_DRIVER_IDS_KEY, self::BUSY_DRIVER_IDS_TTL_SECONDS, function () {
+            return Trip::whereIn('state_id', [State::ACCEPTED, State::STARTED])
+                ->whereNotNull('driver_id')
+                ->pluck('driver_id')
+                ->toArray();
+        });
+    }
+
+    public function forgetBusyDriverIds(): void
+    {
+        Cache::forget(self::BUSY_DRIVER_IDS_KEY);
     }
 }

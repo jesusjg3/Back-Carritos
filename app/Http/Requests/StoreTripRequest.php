@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests;
 
+use App\Helpers\GeoHelper;
 use Illuminate\Foundation\Http\FormRequest;
 
 class StoreTripRequest extends FormRequest
@@ -52,26 +53,25 @@ class StoreTripRequest extends FormRequest
 
     public function withValidator($validator)
     {
-        $validator->after(function ($validator) {
-            $lat = $this->input('origin_lat');
-            $lng = $this->input('origin_lng');
+        $validator->after(function ($validatorInstance) {
+            $originLatitude = $this->input('origin_lat');
+            $originLongitude = $this->input('origin_lng');
 
-            if ($lat !== null && $lng !== null && config('services.campus.geofence_enabled', true)) {
-                // Punto central y radio configurables del campus.
-                $centerLat = (float) config('services.campus.latitude');
-                $centerLng = (float) config('services.campus.longitude');
-                $radiusKm = (float) config('services.campus.radius_km');
-                
-                // Calcular distancia en km (Fórmula de Haversine)
-                $earthRadius = 6371;
-                $dLat = deg2rad($lat - $centerLat);
-                $dLng = deg2rad($lng - $centerLng);
-                $haversineValA = sin($dLat/2) * sin($dLat/2) + cos(deg2rad($centerLat)) * cos(deg2rad($lat)) * sin($dLng/2) * sin($dLng/2);
-                $haversineValC = 2 * atan2(sqrt($haversineValA), sqrt(1-$haversineValA));
-                $distance = $earthRadius * $haversineValC;
+            if ($originLatitude !== null && $originLongitude !== null && config('services.campus.geofence_enabled', true)) {
+                $centerLatitude = (float) config('services.campus.latitude');
+                $centerLongitude = (float) config('services.campus.longitude');
+                $radiusKilometers = (float) config('services.campus.radius_km');
 
-                if ($distance > $radiusKm) {
-                    $validator->errors()->add('origin_lat', 'Estás fuera de la zona de servicio permitida para pedir carritos.');
+                // Consumir el cálculo unificado en GeoHelper evitando duplicar la fórmula de Haversine
+                $distanceFromCenter = GeoHelper::calculateDistanceKm(
+                    (float) $originLatitude,
+                    (float) $originLongitude,
+                    $centerLatitude,
+                    $centerLongitude
+                );
+
+                if ($distanceFromCenter > $radiusKilometers) {
+                    $validatorInstance->errors()->add('origin_lat', 'Estás fuera de la zona de servicio permitida para pedir carritos.');
                 }
             }
         });

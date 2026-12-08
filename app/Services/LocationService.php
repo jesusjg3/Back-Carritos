@@ -2,102 +2,148 @@
 
 namespace App\Services;
 
-use Illuminate\Support\Facades\Cache;
-use App\Models\Trip;
-use App\Models\State;
 use App\Events\DriverGlobalLocationUpdated;
-use App\Events\TripLocationUpdated;
 use App\Events\DriverOffline;
-use Illuminate\Support\Facades\Log;
-use Exception;
+use App\Events\TripLocationUpdated;
+use App\Helpers\GeoHelper;
+use App\Models\State;
+use App\Repositories\AssignmentRepository;
+use App\Repositories\DisconnectRequestRepository;
 use App\Repositories\EventRepository;
 use App\Repositories\TripRepository;
-use App\Repositories\VehicleRepository;
-use App\Repositories\DisconnectRequestRepository;
-use App\Repositories\AssignmentRepository;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
+use Throwable;
 
 class LocationService
 {
-    private const ACTIVE_DRIVER_IDS_KEY = 'drivers.live.ids';
+    public const ACTIVE_EVENT_VEHICLES_CACHE_KEY = 'active_event_vehicles';
+    private const ACTIVE_EVENT_VEHICLES_TTL_SECONDS = 60;
+    private const VEHICLE_STATUS_MAINTENANCE = 'maintenance';
+    private const ACTIVE_DRIVER_IDS_KEY = 'drivers.active_assignment_ids';
+    private const ACTIVE_DRIVER_IDS_TTL_SECONDS = 10;
+    private const ASSIGNMENT_CACHE_TTL_SECONDS = 5;
+    private const CACHE_TTL_MINUTES = 30;
+
     protected EventRepository $eventRepo;
     protected TripRepository $tripRepo;
     protected DisconnectRequestRepository $disconnectRequestRepository;
     protected AssignmentRepository $assignmentRepository;
+    protected DriverAccessService $driverAccess;
 
     public function __construct(
         EventRepository $eventRepo,
         TripRepository $tripRepo,
         DisconnectRequestRepository $disconnectRequestRepository,
-        AssignmentRepository $assignmentRepository
+        AssignmentRepository $assignmentRepository,
+        DriverAccessService $driverAccess
     ) {
+        $this->driverAccess = $driverAccess;
         $this->eventRepo = $eventRepo;
         $this->tripRepo = $tripRepo;
         $this->disconnectRequestRepository = $disconnectRequestRepository;
         $this->assignmentRepository = $assignmentRepository;
     }
 
-    public function calculateDistanceKm(float $lat1, float $lng1, float $lat2, float $lng2): float
-    {
-        $earthRadiusKm = 6371;
-
-        $deltaLat = deg2rad($lat2 - $lat1);
-        $deltaLng = deg2rad($lng2 - $lng1);
-
-        $a = sin($deltaLat / 2) ** 2
-            + cos(deg2rad($lat1)) * cos(deg2rad($lat2)) * sin($deltaLng / 2) ** 2;
-
-        return 2 * $earthRadiusKm * asin(min(1, sqrt($a)));
-    }
-
     public function getActiveEventVehicleIds(): array
     {
-        return Cache::remember('active_event_vehicles', 60, function () {
-            return $this->eventRepo->getActiveEventVehicleIds();
-        });
+        return Cache::remember(
+            self::ACTIVE_EVENT_VEHICLES_CACHE_KEY,
+            self::ACTIVE_EVENT_VEHICLES_TTL_SECONDS,
+            fn () => $this->eventRepo->getActiveEventVehicleIds()
+        );
     }
 
-    public function getDriverLocationKey(int $driverId): string
+    public static function forgetActiveEventVehicleIds(): void
+    {
+        Cache::forget(self::ACTIVE_EVENT_VEHICLES_CACHE_KEY);
+    }
+
+    public function isVehicleInActiveEvent(?int $vehicleId): bool
+    {
+        return $vehicleId !== null && in_array($vehicleId, $this->getActiveEventVehicleIds(), true);
+    }
+
+    /**
+     * Drivers that may receive a new trip request: online, free, allowed to operate, vehicle
+     * available and not reserved for an event.
+     */
+    public function getEligibleDriverIds(): array
+    {
+        $freeOnlineDriverIds = array_diff($this->getOnlineDriverIds(), $this->tripRepo->getBusyDriverIds());
+        if (empty($freeOnlineDriverIds)) {
+            return [];
+        }
+
+        $eligibleDriverIds = [];
+        foreach ($this->assignmentRepository->getActiveAssignmentsForUsers($freeOnlineDriverIds) as $assignment) {
+            $driver = $assignment->user;
+            $vehicle = $assignment->vehicle;
+
+            if (!$driver || $this->driverAccess->denialFor($driver, $assignment, false)) {
+                continue;
+            }
+            if ($vehicle && ($vehicle->status === self::VEHICLE_STATUS_MAINTENANCE || $this->isVehicleInActiveEvent($vehicle->id))) {
+                continue;
+            }
+            $eligibleDriverIds[] = $driver->id;
+        }
+
+        return $eligibleDriverIds;
+    }
+
+    private function getOnlineDriverIds(): array
+    {
+        $candidateIds = $this->getActiveDriverIds();
+        $onlineKeys = array_map(fn (int $driverId) => self::getDriverOnlineKey($driverId), $candidateIds);
+        $onlineFlags = Cache::many($onlineKeys);
+
+        return array_values(array_filter(
+            $candidateIds,
+            fn (int $driverId) => (bool) ($onlineFlags[self::getDriverOnlineKey($driverId)] ?? false)
+        ));
+    }
+
+    public static function getDriverLocationKey(int $driverId): string
     {
         return "driver.location.{$driverId}";
     }
 
-    public function getDriverOnlineKey(int $driverId): string
+    public static function getDriverOnlineKey(int $driverId): string
     {
         return "driver.online.{$driverId}";
     }
 
+    /**
+     * Drivers allowed to be online come from the DB (active assignments), not from a cached list that
+     * concurrent pings would overwrite. Offline drivers are skipped because their location key expires.
+     */
     public function getActiveDriverIds(): array
     {
-        return Cache::get(self::ACTIVE_DRIVER_IDS_KEY, []);
+        return Cache::remember(
+            self::ACTIVE_DRIVER_IDS_KEY,
+            self::ACTIVE_DRIVER_IDS_TTL_SECONDS,
+            fn () => $this->assignmentRepository->getActiveDriverIds()
+        );
     }
 
-    public function rememberDriverId(int $driverId): void
+    private function getDriverAssignment(int $driverId)
     {
-        $driverIds = $this->getActiveDriverIds();
-
-        if (!in_array($driverId, $driverIds, true)) {
-            $driverIds[] = $driverId;
-            Cache::put(self::ACTIVE_DRIVER_IDS_KEY, $driverIds, now()->addMinutes(30));
-        }
-    }
-
-    public function forgetDriverId(int $driverId): void
-    {
-        $driverIds = $this->getActiveDriverIds();
-
-        $driverIds = array_filter($driverIds, static fn($id) => $id !== $driverId);
-
-        Cache::put(self::ACTIVE_DRIVER_IDS_KEY, $driverIds, now()->addMinutes(30));
+        return Cache::remember(
+            "driver.assignment.{$driverId}",
+            self::ASSIGNMENT_CACHE_TTL_SECONDS,
+            fn () => $this->assignmentRepository->getActiveAssignmentByUserId($driverId)
+        );
     }
 
     public function updateLocationAndBroadcast(int $driverId, string $driverName, array $data): ?array
     {
         if ($this->disconnectRequestRepository->hasPendingRequest($driverId)) {
-            // Ignorar actualizaciones si hay una desconexión pendiente
+            // Ignorar actualizaciones si el conductor tiene una solicitud de desconexión en trámite
             return null;
         }
 
-        $assignment = $this->assignmentRepository->getActiveAssignmentByUserId($driverId);
+        $assignment = $this->getDriverAssignment($driverId);
         $vehicle = $assignment ? $assignment->vehicle : null;
 
         $payload = [
@@ -114,27 +160,33 @@ class LocationService
             ] : null,
         ];
 
-        Cache::put($this->getDriverLocationKey($driverId), $payload, now()->addMinutes(30));
-        Cache::put($this->getDriverOnlineKey($driverId), true, now()->addMinutes(30));
-        $this->rememberDriverId($driverId);
+        // Guardado ultrarrápido en RAM con Redis para acceso instantáneo
+        Cache::put($this->getDriverLocationKey($driverId), $payload, now()->addMinutes(self::CACHE_TTL_MINUTES));
+        Cache::put($this->getDriverOnlineKey($driverId), true, now()->addMinutes(self::CACHE_TTL_MINUTES));
 
-        // Remove from approved disconnects if they reconnect
-        // This is no longer needed since they are forcefully logged out.
-
-        // Check if vehicle is in an active event
+        // Validar si el vehículo está participando en un evento activo institucional
         $isInEvent = false;
         if ($vehicle) {
             $activeEventVehicleIds = $this->getActiveEventVehicleIds();
-            $isInEvent = in_array($vehicle->id, $activeEventVehicleIds);
+            $isInEvent = in_array($vehicle->id, $activeEventVehicleIds, true);
         }
 
         $isAvailable = !in_array($driverId, $this->tripRepo->getBusyDriverIds(), true);
 
         try {
-            $vStatus = $vehicle ? $vehicle->status : 'active';
-            broadcast(new DriverGlobalLocationUpdated($driverId, (float) $data['latitude'], (float) $data['longitude'], $vStatus, $driverName, $payload['vehicle'], $isInEvent, $isAvailable));
-        } catch (Exception $e) {
-            Log::error("Error broadcasting DriverGlobalLocationUpdated: " . $e->getMessage());
+            $vehicleStatus = $vehicle ? $vehicle->status : 'active';
+            broadcast(new DriverGlobalLocationUpdated(
+                $driverId,
+                (float) $data['latitude'],
+                (float) $data['longitude'],
+                $vehicleStatus,
+                $driverName,
+                $payload['vehicle'],
+                $isInEvent,
+                $isAvailable
+            ));
+        } catch (Throwable $exceptionInstance) {
+            Log::error('Error broadcasting DriverGlobalLocationUpdated: ' . $exceptionInstance->getMessage());
         }
 
         $this->broadcastToActiveTrip($driverId, (float) $data['latitude'], (float) $data['longitude']);
@@ -146,16 +198,15 @@ class LocationService
     {
         Cache::forget($this->getDriverLocationKey($driverId));
         Cache::forget($this->getDriverOnlineKey($driverId));
-        $this->forgetDriverId($driverId);
 
         try {
             broadcast(new DriverOffline($driverId));
-        } catch (Exception $e) {
-            Log::error("Error broadcasting DriverOffline: " . $e->getMessage());
+        } catch (Throwable $exceptionInstance) {
+            Log::error('Error broadcasting DriverOffline: ' . $exceptionInstance->getMessage());
         }
     }
 
-    private function broadcastToActiveTrip(int $driverId, float $lat, float $lng): void
+    private function broadcastToActiveTrip(int $driverId, float $latitude, float $longitude): void
     {
         $activeTrip = $this->tripRepo->getActiveTripForDriver($driverId);
 
@@ -163,32 +214,43 @@ class LocationService
             $status = ($activeTrip->state_id === State::ACCEPTED) ? 'accepted' : 'started';
             try {
                 broadcast(new TripLocationUpdated(
-                    $activeTrip->id,
+                    $activeTrip,
                     $driverId,
-                    $lat,
-                    $lng,
+                    $latitude,
+                    $longitude,
                     $status
                 ));
-            } catch (Exception $e) {
-                Log::error("Error broadcasting TripLocationUpdated: " . $e->getMessage());
+            } catch (Throwable $exceptionInstance) {
+                Log::error('Error broadcasting TripLocationUpdated: ' . $exceptionInstance->getMessage());
             }
         }
     }
 
-    public function getNearbyDrivers(float $centerLat, float $centerLng, float $radius): array
+    public function getNearbyDrivers(float $centerLatitude, float $centerLongitude, float $radiusKilometers): array
     {
-        $activeEventVehicleIds = $this->getActiveEventVehicleIds();
+        $activeDriverIds = $this->getActiveDriverIds();
+        if (empty($activeDriverIds)) {
+            return [];
+        }
 
-        // Obtener conductores que actualmente tienen un viaje activo (para no mostrarlos a usuarios genéricos)
+        $activeEventVehicleIds = $this->getActiveEventVehicleIds();
         $busyDriverIds = $this->tripRepo->getBusyDriverIds();
 
-        $drivers = [];
-        foreach ($this->getActiveDriverIds() as $driverId) {
-            if (in_array($driverId, $busyDriverIds)) {
+        // Optimización Redis: Carga por lote (MGET) de ubicaciones para evitar saturación de red con peticiones individuales
+        $locationKeys = array_map(
+            fn (int $driverIdentifier) => $this->getDriverLocationKey($driverIdentifier),
+            $activeDriverIds
+        );
+        $cachedLocations = Cache::many($locationKeys);
+
+        $nearbyDrivers = [];
+        foreach ($activeDriverIds as $driverId) {
+            if (in_array($driverId, $busyDriverIds, true)) {
                 continue;
             }
 
-            $location = Cache::get($this->getDriverLocationKey($driverId));
+            $cacheKey = $this->getDriverLocationKey($driverId);
+            $location = $cachedLocations[$cacheKey] ?? null;
 
             if (!is_array($location)) {
                 continue;
@@ -198,24 +260,24 @@ class LocationService
                 if ($location['vehicle']['status'] === 'maintenance') {
                     continue;
                 }
-                $vId = $location['vehicle']['id'] ?? null;
-                if ($vId && in_array($vId, $activeEventVehicleIds)) {
+                $vehicleId = $location['vehicle']['id'] ?? null;
+                if ($vehicleId && in_array($vehicleId, $activeEventVehicleIds, true)) {
                     continue;
                 }
             }
 
-            $distance = $this->calculateDistanceKm(
-                $centerLat,
-                $centerLng,
+            $distance = GeoHelper::calculateDistanceKm(
+                $centerLatitude,
+                $centerLongitude,
                 (float) $location['latitude'],
                 (float) $location['longitude']
             );
 
-            if ($distance > $radius) {
+            if ($distance > $radiusKilometers) {
                 continue;
             }
 
-            $drivers[] = [
+            $nearbyDrivers[] = [
                 'id' => $location['driver_id'],
                 'name' => $location['name'],
                 'lat' => (float) $location['latitude'],
@@ -225,30 +287,54 @@ class LocationService
             ];
         }
 
-        usort($drivers, static fn (array $left, array $right) => $left['distance_km'] <=> $right['distance_km']);
+        usort(
+            $nearbyDrivers,
+            static fn (array $leftDriver, array $rightDriver) => $leftDriver['distance_km'] <=> $rightDriver['distance_km']
+        );
 
-        return $drivers;
+        return $nearbyDrivers;
     }
 
     public function getOnlineDrivers(bool $isAdmin): array
     {
+        $activeDriverIds = $this->getActiveDriverIds();
+        if (empty($activeDriverIds)) {
+            return [];
+        }
+
         $activeEventVehicleIds = $isAdmin ? [] : $this->getActiveEventVehicleIds();
         $pendingDriverIds = $isAdmin ? $this->disconnectRequestRepository->getPendingDriverIds() : [];
 
-        $drivers = [];
-        foreach ($this->getActiveDriverIds() as $driverId) {
-            $location = Cache::get($this->getDriverLocationKey($driverId));
-            $isOnline = Cache::get($this->getDriverOnlineKey($driverId), false);
+        // Optimización Redis: Batch retrieval simultáneo de ubicaciones y estados online
+        $locationKeys = array_map(
+            fn (int $driverIdentifier) => $this->getDriverLocationKey($driverIdentifier),
+            $activeDriverIds
+        );
+        $onlineKeys = array_map(
+            fn (int $driverIdentifier) => $this->getDriverOnlineKey($driverIdentifier),
+            $activeDriverIds
+        );
+
+        $cachedLocations = Cache::many($locationKeys);
+        $cachedOnlineStatuses = Cache::many($onlineKeys);
+
+        $onlineDrivers = [];
+        foreach ($activeDriverIds as $driverId) {
+            $locationKey = $this->getDriverLocationKey($driverId);
+            $onlineKey = $this->getDriverOnlineKey($driverId);
+
+            $location = $cachedLocations[$locationKey] ?? null;
+            $isOnline = (bool) ($cachedOnlineStatuses[$onlineKey] ?? false);
 
             if (is_array($location) && $isOnline) {
                 if (!$isAdmin && isset($location['vehicle']) && $location['vehicle']) {
-                    $vId = $location['vehicle']['id'] ?? null;
-                    if ($vId && in_array($vId, $activeEventVehicleIds)) {
+                    $vehicleId = $location['vehicle']['id'] ?? null;
+                    if ($vehicleId && in_array($vehicleId, $activeEventVehicleIds, true)) {
                         continue;
                     }
                 }
 
-                $drivers[] = [
+                $onlineDrivers[] = [
                     'id' => $location['driver_id'],
                     'name' => $location['name'],
                     'latitude' => (float) $location['latitude'],
@@ -256,11 +342,11 @@ class LocationService
                     'location_updated_at' => $location['updated_at'],
                     'is_online' => true,
                     'vehicle' => $location['vehicle'] ?? null,
-                    'is_disconnect_pending' => in_array($driverId, $pendingDriverIds),
+                    'is_disconnect_pending' => in_array($driverId, $pendingDriverIds, true),
                 ];
             }
         }
 
-        return $drivers;
+        return $onlineDrivers;
     }
 }

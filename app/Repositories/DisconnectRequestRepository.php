@@ -48,6 +48,11 @@ class DisconnectRequestRepository
             ->update(['status' => $status]) > 0;
     }
 
+    public function deletePendingForDriver(int $driverId): int
+    {
+        return DisconnectRequest::where('driver_id', $driverId)->where('status', 'pending')->delete();
+    }
+
     public function getPendingDriverIds(): array
     {
         return DisconnectRequest::where('status', 'pending')

@@ -17,6 +17,8 @@ return new class extends Migration
             $table->string('reason');
             $table->enum('status', ['pending', 'approved', 'rejected'])->default('pending');
             $table->timestamps();
+
+            $table->index(['driver_id', 'status']);
         });
     }
 

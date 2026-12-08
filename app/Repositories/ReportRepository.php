@@ -9,20 +9,36 @@ use App\Models\Destination;
 use App\Models\State;
 use App\Models\Shift;
 use App\Models\Complaint;
+use App\Models\DisconnectRequest;
 use App\Models\Vehicle;
+use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Cache;
 class ReportRepository
 {
+    /** Placeholder labels the app sends when the user did not pick a named place; they are not real destinations. */
+    private const GENERIC_LOCATION_ADDRESSES = ['Mi Ubicación Actual', 'Ubicación personalizada'];
+    private const TRIPS_COORDINATES_LIMIT = 5000;
+
+    /** Trip duration is measured between the real start and finish, not between row updates. */
+    private const TRIP_DURATION_MINUTES_SQL = 'EXTRACT(EPOCH FROM (trips.finished_at - trips.started_at))/60';
+
     /**
      * Obtener resumen de rendimiento de conductores.
      */
     public function getDriversSummary(?string $search = null, ?int $perPage = null, ?string $startDate = null, ?string $endDate = null)
     {
+        // Seats of riders that did not cancel: trips.passengers_count keeps the original request size.
+        $ridersSql = "(SELECT COALESCE(SUM(trip_passengers.passengers_count), 0) FROM trip_passengers WHERE trip_passengers.trip_id = trips.id AND trip_passengers.status <> 'cancelled' AND trip_passengers.deleted_at IS NULL)";
+
         $query = User::whereHas('rol', function ($query) {
                 $query->where('rol_name', 'conductor');
             })
-            ->leftJoin('trips', 'users.id', '=', 'trips.driver_id')
+            // Date limits live in the JOIN: in WHERE they would drop drivers that had no trips in the range.
+            ->leftJoin('trips', function ($join) use ($startDate, $endDate) {
+                $join->on('users.id', '=', 'trips.driver_id');
+                $this->applyDateFilters($join, $startDate, $endDate, 'trips.created_at');
+            })
             ->leftJoin('user_ratings', 'users.id', '=', 'user_ratings.user_id')
             ->select(
                 'users.id',
@@ -33,13 +49,11 @@ class ReportRepository
                 'users.is_active',
                 DB::raw('COUNT(CASE WHEN trips.state_id = ' . State::FINISHED . ' THEN 1 END) as completed_trips'),
                 DB::raw('COUNT(CASE WHEN trips.state_id = ' . State::CANCELLED . ' THEN 1 END) as canceled_trips'),
-                DB::raw('CAST(COALESCE(SUM(CASE WHEN trips.state_id = ' . State::FINISHED . ' THEN trips.passengers_count ELSE 0 END), 0) AS INTEGER) as total_passengers'),
-                DB::raw('COALESCE(ROUND(AVG(CASE WHEN trips.state_id = ' . State::FINISHED . ' THEN trips.passengers_count END)::numeric, 1), 0.0) as avg_passengers'),
-                DB::raw('COALESCE(ROUND(AVG(CASE WHEN trips.state_id = ' . State::FINISHED . ' THEN EXTRACT(EPOCH FROM (trips.updated_at - trips.created_at))/60 END)::numeric, 1), 0.0) as avg_duration_minutes')
+                DB::raw('CAST(COALESCE(SUM(CASE WHEN trips.state_id = ' . State::FINISHED . ' THEN ' . $ridersSql . ' ELSE 0 END), 0) AS INTEGER) as total_passengers'),
+                DB::raw('COALESCE(ROUND(AVG(CASE WHEN trips.state_id = ' . State::FINISHED . ' THEN ' . $ridersSql . ' END)::numeric, 1), 0.0) as avg_passengers'),
+                DB::raw('COALESCE(ROUND(AVG(CASE WHEN trips.state_id = ' . State::FINISHED . ' THEN ' . self::TRIP_DURATION_MINUTES_SQL . ' END)::numeric, 1), 0.0) as avg_duration_minutes')
             )
             ->groupBy('users.id', 'users.name', 'users.email', 'user_ratings.score', 'user_ratings.rating_count', 'users.is_active');
-
-        $this->applyDateFilters($query, $startDate, $endDate, 'trips.created_at');
 
         if ($search) {
             $query->where(function ($subQuery) use ($search) {
@@ -71,7 +85,7 @@ class ReportRepository
     public function getDestinationsSummary(int $safeTotalCompleted, ?string $startDate = null, ?string $endDate = null): array
     {
         $query = Trip::where('state_id', State::FINISHED)
-                     ->whereNotIn('destination_address', ['Mi Ubicación Actual', 'Ubicación personalizada']);
+                     ->whereNotIn('destination_address', self::GENERIC_LOCATION_ADDRESSES);
         $this->applyDateFilters($query, $startDate, $endDate);
 
         return $query->select(
@@ -172,8 +186,8 @@ class ReportRepository
     public function getRoutesPerformance(?string $startDate = null, ?string $endDate = null): array
     {
         $query = Trip::where('state_id', State::FINISHED)
-                     ->whereNotIn('origin_address', ['Mi Ubicación Actual', 'Ubicación personalizada'])
-                     ->whereNotIn('destination_address', ['Mi Ubicación Actual', 'Ubicación personalizada']);
+                     ->whereNotIn('origin_address', self::GENERIC_LOCATION_ADDRESSES)
+                     ->whereNotIn('destination_address', self::GENERIC_LOCATION_ADDRESSES);
 
         $this->applyDateFilters($query, $startDate, $endDate, 'created_at', now()->subDays(15));
 
@@ -181,7 +195,7 @@ class ReportRepository
                     'origin_address',
                     'destination_address',
                     DB::raw('COUNT(*) as count'),
-                    DB::raw('COALESCE(ROUND(AVG(EXTRACT(EPOCH FROM (updated_at - created_at))/60)::numeric, 1), 0.0) as avg_duration_minutes')
+                    DB::raw('COALESCE(ROUND(AVG(' . self::TRIP_DURATION_MINUTES_SQL . ')::numeric, 1), 0.0) as avg_duration_minutes')
                 )
                 ->groupBy('origin_address', 'destination_address')
                 ->orderBy('count', 'desc')
@@ -197,10 +211,10 @@ class ReportRepository
                 'destination_address',
                 DB::raw('COUNT(CASE WHEN state_id = ' . State::FINISHED . ' THEN 1 END) as completed_trips'),
                 DB::raw('COUNT(CASE WHEN state_id = ' . State::CANCELLED . ' THEN 1 END) as canceled_trips'),
-                DB::raw('COALESCE(ROUND(AVG(CASE WHEN state_id = ' . State::FINISHED . ' THEN EXTRACT(EPOCH FROM (updated_at - created_at))/60 END)::numeric, 1), 0.0) as avg_duration_minutes')
+                DB::raw('COALESCE(ROUND(AVG(CASE WHEN state_id = ' . State::FINISHED . ' THEN ' . self::TRIP_DURATION_MINUTES_SQL . ' END)::numeric, 1), 0.0) as avg_duration_minutes')
             )
-            ->whereNotIn('origin_address', ['Mi Ubicación Actual', 'Ubicación personalizada'])
-            ->whereNotIn('destination_address', ['Mi Ubicación Actual', 'Ubicación personalizada'])
+            ->whereNotIn('origin_address', self::GENERIC_LOCATION_ADDRESSES)
+            ->whereNotIn('destination_address', self::GENERIC_LOCATION_ADDRESSES)
             ->groupBy('origin_address', 'destination_address');
 
         $this->applyDateFilters($query, $startDate, $endDate);
@@ -223,19 +237,24 @@ class ReportRepository
         $query = User::whereHas('rol', function ($q) {
                 $q->where('rol_name', 'pasajero');
             })
-            ->leftJoin('trip_passengers', 'users.id', '=', 'trip_passengers.passenger_id')
-            ->leftJoin('trips', 'trip_passengers.trip_id', '=', 'trips.id')
+            ->leftJoin('trip_passengers', function ($join) {
+                $join->on('users.id', '=', 'trip_passengers.passenger_id')
+                     ->whereNull('trip_passengers.deleted_at');
+            })
+            // Date limits live in the JOIN: in WHERE they would drop passengers that had no trips in the range.
+            ->leftJoin('trips', function ($join) use ($startDate, $endDate) {
+                $join->on('trip_passengers.trip_id', '=', 'trips.id');
+                $this->applyDateFilters($join, $startDate, $endDate, 'trips.created_at');
+            })
             ->select(
                 'users.id',
                 'users.name',
                 'users.email',
                 'users.is_active',
-                DB::raw('COUNT(CASE WHEN trips.state_id = ' . State::FINISHED . ' THEN 1 END) as completed_trips'),
-                DB::raw('COUNT(CASE WHEN trips.state_id = ' . State::CANCELLED . ' THEN 1 END) as canceled_trips')
+                DB::raw("COUNT(CASE WHEN trips.state_id = " . State::FINISHED . " AND trip_passengers.status <> 'cancelled' THEN 1 END) as completed_trips"),
+                DB::raw("COUNT(CASE WHEN trips.id IS NOT NULL AND (trips.state_id = " . State::CANCELLED . " OR trip_passengers.status = 'cancelled') THEN 1 END) as canceled_trips")
             )
             ->groupBy('users.id', 'users.name', 'users.email', 'users.is_active');
-
-        $this->applyDateFilters($query, $startDate, $endDate, 'trips.created_at');
 
         if ($search) {
             $query->where(function ($q) use ($search) {
@@ -287,6 +306,7 @@ class ReportRepository
         $this->applyDateFilters($query, $startDate, $endDate);
 
         return $query->select('origin_lat as lat', 'origin_lng as lng')
+            ->limit(self::TRIPS_COORDINATES_LIMIT)
             ->get()
             ->toArray();
     }
@@ -327,20 +347,23 @@ class ReportRepository
                 'completed' => $completedTripsQuery->count(),
                 'complaints' => (clone $complaintsQuery)->count(),
                 'pending_complaints' => (clone $complaintsQuery)->where('status', 'pending')->count(),
-                'approved_disconnects' => Cache::get('driver.disconnect.approved_ids', [])
+                'approved_disconnects' => Cache::get(DisconnectRequest::APPROVED_IDS_CACHE_KEY, [])
             ];
     }
 
+    /**
+     * Works on query builders and on JoinClause: the end date is inclusive for the whole day.
+     */
     private function applyDateFilters($query, ?string $startDate, ?string $endDate, string $column = 'created_at', $defaultStartDate = null)
     {
         if ($startDate) {
-            $query->where($column, '>=', $startDate);
+            $query->where($column, '>=', Carbon::parse($startDate)->startOfDay());
         } elseif ($defaultStartDate) {
             $query->where($column, '>=', $defaultStartDate);
         }
 
         if ($endDate) {
-            $query->where($column, '<=', \Carbon\Carbon::parse($endDate)->endOfDay());
+            $query->where($column, '<', Carbon::parse($endDate)->addDay()->startOfDay());
         }
 
         return $query;

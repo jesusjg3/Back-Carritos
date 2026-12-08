@@ -2,16 +2,24 @@
 
 namespace App\Services;
 
+use App\Repositories\AssignmentRepository;
 use App\Repositories\EventRepository;
 use Illuminate\Support\Facades\DB;
 
 class EventService
 {
     protected EventRepository $eventRepo;
+    protected AssignmentRepository $assignmentRepo;
+    protected SessionRevocationService $sessionRevocation;
 
-    public function __construct(EventRepository $eventRepo)
-    {
+    public function __construct(
+        EventRepository $eventRepo,
+        AssignmentRepository $assignmentRepo,
+        SessionRevocationService $sessionRevocation
+    ) {
         $this->eventRepo = $eventRepo;
+        $this->assignmentRepo = $assignmentRepo;
+        $this->sessionRevocation = $sessionRevocation;
     }
 
     public function getAllEvents($search = null, $itemsPerPage = 15, $status = null)
@@ -26,7 +34,7 @@ class EventService
 
     public function createEvent(array $data)
     {
-        return DB::transaction(function () use ($data) {
+        $createdEvent = DB::transaction(function () use ($data) {
             $eventData = collect($data)->only(['name', 'description', 'start_date', 'end_date', 'is_active'])->toArray();
             $event = $this->eventRepo->create($eventData);
 
@@ -36,11 +44,16 @@ class EventService
 
             return $this->eventRepo->find($event->id);
         });
+
+        LocationService::forgetActiveEventVehicleIds();
+        return $createdEvent;
     }
 
     public function updateEvent(int $id, array $data)
     {
-        return DB::transaction(function () use ($id, $data) {
+        $assignmentIdsBefore = $this->eventRepo->find($id)->assignments->pluck('id')->all();
+
+        $updatedEvent = DB::transaction(function () use ($id, $data) {
             $eventData = collect($data)->only(['name', 'description', 'start_date', 'end_date', 'is_active'])->toArray();
             $event = $this->eventRepo->update($id, $eventData);
 
@@ -50,10 +63,31 @@ class EventService
 
             return $this->eventRepo->find($event->id);
         });
+
+        $assignmentIdsAfter = $updatedEvent->assignments->pluck('id')->all();
+        $this->applyEventChange(array_merge($assignmentIdsBefore, $assignmentIdsAfter));
+        return $updatedEvent;
     }
 
     public function deleteEvent(int $id)
     {
-        return $this->eventRepo->delete($id);
+        $assignmentIds = $this->eventRepo->find($id)->assignments->pluck('id')->all();
+
+        $deleted = $this->eventRepo->delete($id);
+        $this->applyEventChange($assignmentIds);
+        return $deleted;
+    }
+
+    /**
+     * Drivers that were operating only thanks to the event lose access with it, so the shift window
+     * is enforced when re-evaluating them.
+     */
+    private function applyEventChange(array $assignmentIds): void
+    {
+        LocationService::forgetActiveEventVehicleIds();
+        $this->sessionRevocation->revokeDriversNoLongerAllowed(
+            $this->assignmentRepo->getUserIdsByAssignmentIds($assignmentIds),
+            true
+        );
     }
 }

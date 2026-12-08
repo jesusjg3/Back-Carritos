@@ -9,6 +9,8 @@ class Rol extends Model
 {
     use SoftDeletes;
 
+    public const DRIVER = 'conductor';
+
     protected $fillable = [
         'rol_name',
     ];

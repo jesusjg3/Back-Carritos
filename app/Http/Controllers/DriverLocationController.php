@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Support\PaginationLimit;
 use App\Http\Requests\UpdateDriverLocationRequest;
 use App\Http\Requests\GetNearbyDriversRequest;
 use App\Services\LocationService;
@@ -104,7 +105,7 @@ class DriverLocationController extends Controller
     public function getAllDisconnectRequests(Request $request): JsonResponse
     {
 
-        $perPage = (int) $request->input('per_page', 10);
+        $perPage = PaginationLimit::fromRequest($request);
         $status = $request->input('status');
         $search = $request->input('search');
 

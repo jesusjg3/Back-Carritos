@@ -15,6 +15,8 @@ class TripPassenger extends Pivot
     const STATUS_DROPPED_OFF = 'dropped_off';
     const STATUS_CANCELLED = 'cancelled';
 
+    const ACTIVE_STATUSES = [self::STATUS_REQUESTED, self::STATUS_ACCEPTED, self::STATUS_BOARDED];
+
     protected $table = 'trip_passengers';
 
     public $incrementing = true;

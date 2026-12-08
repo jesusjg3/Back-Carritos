@@ -2,10 +2,14 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\SoftDeletes;
 
 class Trip extends Model
 {
+    use HasFactory, SoftDeletes;
+
     protected $fillable = [
         'driver_id',
         'state_id',
@@ -20,6 +24,23 @@ class Trip extends Model
         'request_attempt',
         'cancel_reason',
     ];
+
+    /**
+     * Define las transformaciones de atributos para garantizar tipos de datos precisos.
+     *
+     * @return array<string, string>
+     */
+    protected function casts(): array
+    {
+        return [
+            'origin_lat' => 'float',
+            'origin_lng' => 'float',
+            'destination_lat' => 'float',
+            'destination_lng' => 'float',
+            'distance' => 'float',
+            'passengers_count' => 'integer',
+        ];
+    }
 
     public function passengers()
     {
@@ -54,6 +75,3 @@ class Trip extends Model
         return $this->hasMany(TripRating::class);
     }
 }
-
-
-

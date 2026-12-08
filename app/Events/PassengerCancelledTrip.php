@@ -18,7 +18,7 @@ class PassengerCancelledTrip implements ShouldBroadcastNow
     public $passengerId;
     public $reason;
 
-    public function __construct(Trip $trip, int $passengerId, string $reason = null)
+    public function __construct(Trip $trip, int $passengerId, ?string $reason = null)
     {
         $this->trip = $trip;
         $this->passengerId = $passengerId;
@@ -31,7 +31,11 @@ class PassengerCancelledTrip implements ShouldBroadcastNow
             'trip_id' => $this->trip->id,
             'passenger_id' => $this->passengerId,
             'reason' => $this->reason,
-            'trip' => $this->trip,
+            'trip' => [
+                'id' => $this->trip->id,
+                'state_id' => $this->trip->state_id,
+                'driver_id' => $this->trip->driver_id,
+            ],
         ];
     }
 
