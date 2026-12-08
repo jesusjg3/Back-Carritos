@@ -6,7 +6,6 @@ use App\Models\Trip;
 use App\Models\TripPassenger;
 use App\Models\State;
 use App\Models\User;
-use App\Models\DriverLocation;
 use App\Services\LocationService;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -26,6 +25,7 @@ class TripRepository
         $query = Trip::with([
             'passengers:users.id,users.name,users.email', 
             'driver:id,name,email', 
+            'vehicle:id,plate,brand,model',
             'state:id,state_name', 
             'ratings:id,trip_id,emitter_id,receiver_id,rating,comment', 
             'ratings.emitter:id,name'
@@ -161,7 +161,8 @@ class TripRepository
                 $subQuery->select('trip_id')
                   ->from('trip_passengers')
                   ->where('passenger_id', $excludePassengerId)
-                  ->where('status', TripPassenger::STATUS_CANCELLED);
+                  // A passenger already dropped off must not "rejoin" the same running trip.
+                  ->whereIn('status', [TripPassenger::STATUS_CANCELLED, TripPassenger::STATUS_DROPPED_OFF]);
             });
         }
 
@@ -214,10 +215,7 @@ class TripRepository
 
     public function updatePassengerStatus(int $tripId, int $passengerId, string $status, array $pickupData = [])
     {
-        $data = [
-            'status' => $status,
-            'updated_at' => now()
-        ];
+        $data = $this->passengerStatusAttributes($status) + ['updated_at' => now()];
 
         if (array_key_exists('pickup_lat', $pickupData)) {
             $data['pickup_lat'] = $pickupData['pickup_lat'];
@@ -242,7 +240,18 @@ class TripRepository
     {
         return TripPassenger::where('trip_id', $tripId)
             ->where('status', $oldStatus)
-            ->update(['status' => $newStatus]);
+            ->update($this->passengerStatusAttributes($newStatus));
+    }
+
+    // Every path into "boarded" (auto-board on start or explicit board) records the pickup time.
+    private function passengerStatusAttributes(string $status): array
+    {
+        $attributes = ['status' => $status];
+        if ($status === TripPassenger::STATUS_BOARDED) {
+            $attributes['boarded_at'] = now();
+        }
+
+        return $attributes;
     }
 
     public function getActivePassengersCount(int $tripId)

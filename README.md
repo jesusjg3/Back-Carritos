@@ -11,7 +11,7 @@ El backend implementa una arquitectura desacoplada y orientada al dominio con es
 ```mermaid
 flowchart TD
     Cliente["Petición HTTP / Cliente WS"] --> Routing["routes/api.php & routes/channels.php"]
-    Routing --> Middleware["Middleware\n(JWT, Spatie Permisos, Geocerca)"]
+    Routing --> Middleware["Middleware\n(JWT, Permisos propios, Geocerca)"]
     Middleware --> Controllers["app/Http/Controllers\n(Recepción, Validación FormRequest, Respuestas)"]
     
     Controllers --> Services["app/Services\n(Reglas de Negocio, Transacciones, Orquestación)"]
@@ -158,7 +158,7 @@ Laravel Reverb proporciona comunicación bidireccional instantánea sin necesida
 | **`REVERB_APP_SECRET`** | `app-secret` | Secreto del servidor Reverb para autorizaciones. |
 | **`REVERB_HOST`** / **`PORT`** | `localhost` / `8080` | Host y puerto donde escucha el servidor de WebSockets. |
 | **`REVERB_SCHEME`** | `http` / `https` | Protocolo de transporte de WebSockets. |
-| **`OSRM_URL`** | `http://router.project-osrm.org/route/v1/driving/` | Endpoint base del servicio OSRM para cálculo de rutas. |
+| **`OSRM_URL`** | `http://127.0.0.1:5000/route/v1/driving/` | Endpoint base del servicio OSRM para cálculo de rutas. |
 | **`CAMPUS_GEOFENCE_ENABLED`**| `true` / `false` | Activa o suspende la validación de geocerca del campus. |
 | **`CAMPUS_CENTER_LAT`** | `-0.9525` | Latitud del centro geográfico del campus. |
 | **`CAMPUS_CENTER_LNG`** | `-80.7450` | Longitud del centro geográfico del campus. |

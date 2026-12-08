@@ -6,6 +6,8 @@ use App\Models\User;
 use App\Models\Trip;
 use App\Models\TripRating;
 use App\Models\Destination;
+use App\Models\State;
+use App\Models\Vehicle;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Carbon;
 
@@ -93,6 +95,7 @@ class DummyDataSeeder extends Seeder
         ];
 
         $now = Carbon::now();
+        $vehicleIds = Vehicle::pluck('id');
 
         for ($index = 1; $index <= 80; $index++) {
             $passenger = $passengers[array_rand($passengers)];
@@ -102,7 +105,7 @@ class DummyDataSeeder extends Seeder
             // Only finished history: a seeded live trip (INICIADO/SOLICITADO) blocks its random passenger and
             // driver from testing, and an old SOLICITADO one is picked up by the expiry command.
             // 65 terminados, 15 cancelados
-            $stateId = $index <= 65 ? 3 : 5; // 3 TERMINADO, 5 CANCELADO
+            $stateId = $index <= 65 ? State::FINISHED : State::CANCELLED;
 
             // Seleccionar origen y destino aleatorio
             $orig = $destinations->random();
@@ -118,8 +121,15 @@ class DummyDataSeeder extends Seeder
             $minutoAleatorio = rand(0, 59);
             $fechaViaje = $now->copy()->subDays($diasAtras)->setHour($horaAleatoria)->setMinute($minutoAleatorio);
 
+            $isFinished = $stateId === State::FINISHED;
+            // Report durations (time to acceptance, trip length) are computed from these timestamps.
+            $acceptedAt = $fechaViaje->copy()->addMinutes(rand(1, 4));
+            $startedAt = $acceptedAt->copy()->addMinutes(rand(2, 5));
+            $finishedAt = $startedAt->copy()->addMinutes(rand(3, 10));
+
             $trip = Trip::create([
-                'driver_id' => $stateId !== 1 ? $driver->id : null, // Solicitado no tiene conductor asignado aún
+                'driver_id' => $stateId !== State::REQUESTED ? $driver->id : null, // Solicitado no tiene conductor asignado aún
+                'vehicle_id' => $isFinished && $vehicleIds->isNotEmpty() ? $vehicleIds->random() : null,
                 'state_id' => $stateId,
                 'origin_lat' => $orig->latitude,
                 'origin_lng' => $orig->longitude,
@@ -130,8 +140,11 @@ class DummyDataSeeder extends Seeder
                 'distance' => round(rand(100, 1500) / 1000, 2), // distancia entre 0.1km y 1.5km
                 'passengers_count' => rand(1, 4),
                 'request_attempt' => rand(1, 2),
+                'accepted_at' => $isFinished ? $acceptedAt : null,
+                'started_at' => $isFinished ? $startedAt : null,
+                'finished_at' => $isFinished ? $finishedAt : null,
                 'created_at' => $fechaViaje,
-                'updated_at' => $fechaViaje->copy()->addMinutes(rand(3, 10)),
+                'updated_at' => $isFinished ? $finishedAt : $fechaViaje->copy()->addMinutes(rand(3, 10)),
             ]);
 
             // Determine the correct status for the passenger
@@ -147,10 +160,11 @@ class DummyDataSeeder extends Seeder
             // Associate the passenger with the trip
             $trip->passengers()->attach($passenger->id, [
                 'status' => $passengerStatus,
+                'boarded_at' => $isFinished ? $startedAt : null,
             ]);
 
             // Si está terminado, agregar calificación
-            if ($stateId === 3) {
+            if ($isFinished) {
                 TripRating::create([
                     'trip_id' => $trip->id,
                     'emitter_id' => $passenger->id,

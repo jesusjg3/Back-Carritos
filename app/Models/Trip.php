@@ -12,6 +12,7 @@ class Trip extends Model
 
     protected $fillable = [
         'driver_id',
+        'vehicle_id',
         'state_id',
         'origin_lat',
         'origin_lng',
@@ -23,6 +24,9 @@ class Trip extends Model
         'passengers_count',
         'request_attempt',
         'cancel_reason',
+        'accepted_at',
+        'started_at',
+        'finished_at',
     ];
 
     /**
@@ -39,6 +43,9 @@ class Trip extends Model
             'destination_lng' => 'float',
             'distance' => 'float',
             'passengers_count' => 'integer',
+            'accepted_at' => 'datetime',
+            'started_at' => 'datetime',
+            'finished_at' => 'datetime',
         ];
     }
 
@@ -60,14 +67,15 @@ class Trip extends Model
         return $this->belongsTo(User::class, 'driver_id');
     }
 
+    // A deleted vehicle keeps its trips: the history must still show which cart did them.
+    public function vehicle()
+    {
+        return $this->belongsTo(Vehicle::class)->withTrashed();
+    }
+
     public function state()
     {
         return $this->belongsTo(State::class);
-    }
-
-    public function positions()
-    {
-        return $this->hasMany(TripPosition::class);
     }
 
     public function ratings()

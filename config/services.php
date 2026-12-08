@@ -36,7 +36,7 @@ return [
     ],
 
     'osrm' => [
-        'url' => env('OSRM_URL', 'http://router.project-osrm.org/route/v1/driving/'),
+        'url' => env('OSRM_URL', 'http://127.0.0.1:5000/route/v1/driving/'),
     ],
 
     'campus' => [

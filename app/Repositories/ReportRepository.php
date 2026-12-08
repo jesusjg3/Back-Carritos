@@ -22,6 +22,8 @@ class ReportRepository
 
     /** Trip duration is measured between the real start and finish, not between row updates. */
     private const TRIP_DURATION_MINUTES_SQL = 'EXTRACT(EPOCH FROM (trips.finished_at - trips.started_at))/60';
+    // Time from acceptance to the first passenger boarding: the physical pickup the thesis wants to measure.
+    private const PICKUP_MINUTES_SQL = 'EXTRACT(EPOCH FROM ((SELECT MIN(tp.boarded_at) FROM trip_passengers tp WHERE tp.trip_id = trips.id) - trips.accepted_at))/60';
 
     /**
      * Obtener resumen de rendimiento de conductores.
@@ -291,7 +293,8 @@ class ReportRepository
 
         return $query->select(
                 DB::raw('DATE(created_at) as date'),
-                DB::raw('COALESCE(ROUND(AVG(EXTRACT(EPOCH FROM (COALESCE(accepted_at, updated_at) - created_at))/60)::numeric, 1), 0.0) as avg_wait_minutes')
+                DB::raw('COALESCE(ROUND(AVG(EXTRACT(EPOCH FROM (COALESCE(accepted_at, updated_at) - created_at))/60)::numeric, 1), 0.0) as avg_wait_minutes'),
+                DB::raw('COALESCE(ROUND(AVG(' . self::PICKUP_MINUTES_SQL . ')::numeric, 1), 0.0) as avg_pickup_minutes')
             )
             ->groupBy('date')
             ->orderBy('date', 'asc')

@@ -67,6 +67,7 @@ class TripAccepted implements ShouldBroadcastNow
                     'score' => $this->trip->driver->ratingProfile->score ?? 5.0,
                     'latitude' => $driverLocation['latitude'] ?? null,
                     'longitude' => $driverLocation['longitude'] ?? null,
+                    'last_update' => $driverLocation['updated_at'] ?? null,
                     // Agregar más campos si es necesario (foto, placa, etc.)
                 ] : null,
                 'origin' => [
