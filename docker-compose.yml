@@ -10,7 +10,7 @@ services:
     depends_on:
       - db
       - redis
-    # OSRM runs on the host; Linux needs this mapping for host.docker.internal to resolve.
+    # OSRM is reached through its published port; Linux needs this mapping for host.docker.internal.
     extra_hosts:
       - "host.docker.internal:host-gateway"
     command: php artisan serve --host=0.0.0.0 --port=8000
@@ -53,7 +53,7 @@ services:
     depends_on:
       - db
       - redis
-    # OSRM runs on the host; Linux needs this mapping for host.docker.internal to resolve.
+    # OSRM is reached through its published port; Linux needs this mapping for host.docker.internal.
     extra_hosts:
       - "host.docker.internal:host-gateway"
     command: php artisan schedule:work
@@ -70,5 +70,33 @@ services:
       - redis
     command: php artisan reverb:start --host=0.0.0.0 --port=8080
 
+  # Builds the routing graph on the first start only. After changing the map, drop the osrmdata volume.
+  osrm-prepare:
+    image: &osrm-image osrm/osrm-backend@sha256:af5d4a83fb90086a43b1ae2ca22872e6768766ad5fcbb07a29ff90ec644ee409
+    volumes:
+      - ./osrm/manta.osm.pbf:/map/manta.osm.pbf:ro
+      - osrmdata:/data
+    # cell_metrics is written by the last step, so a half-finished run is rebuilt.
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        test -f /data/manta.osrm.cell_metrics ||
+        (cp /map/manta.osm.pbf /data/ &&
+        osrm-extract -p /opt/car.lua /data/manta.osm.pbf &&
+        osrm-partition /data/manta.osrm &&
+        osrm-customize /data/manta.osrm)
+
+  osrm:
+    image: *osrm-image
+    ports:
+      - "5000:5000"
+    volumes:
+      - osrmdata:/data
+    depends_on:
+      osrm-prepare:
+        condition: service_completed_successfully
+    command: osrm-routed --algorithm mld /data/manta.osrm
+
 volumes:
   pgdata:
+  osrmdata:

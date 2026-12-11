@@ -176,6 +176,7 @@ El proyecto incluye un entorno Docker preconfigurado que levanta el stack comple
 # - db: PostgreSQL 15 Alpine en puerto 5432
 # - redis: Redis 7 Alpine en puerto 6379
 # - reverb: Laravel Reverb Server en puerto 8080
+# - osrm: motor de rutas en puerto 5000 (osrm-prepare genera el grafo la primera vez)
 ```
 
 Para iniciar todos los servicios:
@@ -187,6 +188,14 @@ Para aplicar migraciones dentro del contenedor:
 ```bash
 docker compose exec app php artisan migrate --seed
 ```
+
+---
+
+### OSRM
+
+El mapa de Manta está en `osrm/manta.osm.pbf`. El primer arranque genera el grafo en el volumen `osrmdata`; los siguientes lo reutilizan. Para levantar solo el motor de rutas: `docker compose up -d osrm`. Si cambia el mapa, hay que regenerar: `docker compose down` y `docker volume rm <proyecto>_osrmdata`.
+
+Datos del mapa © colaboradores de [OpenStreetMap](https://www.openstreetmap.org/copyright), bajo licencia ODbL.
 
 ---
 
