@@ -59,6 +59,7 @@ class TripStarted implements ShouldBroadcastNow
                     'name' => $this->trip->driver->name,
                     'latitude' => $driverLocation['latitude'] ?? null,
                     'longitude' => $driverLocation['longitude'] ?? null,
+                    'last_update' => $driverLocation['updated_at'] ?? null,
                 ] : null,
                 'origin' => [
                     'lat' => $this->trip->origin_lat,

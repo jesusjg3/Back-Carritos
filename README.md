@@ -11,7 +11,7 @@ El backend implementa una arquitectura desacoplada y orientada al dominio con es
 ```mermaid
 flowchart TD
     Cliente["Petición HTTP / Cliente WS"] --> Routing["routes/api.php & routes/channels.php"]
-    Routing --> Middleware["Middleware\n(JWT, Spatie Permisos, Geocerca)"]
+    Routing --> Middleware["Middleware\n(JWT, Permisos propios, Geocerca)"]
     Middleware --> Controllers["app/Http/Controllers\n(Recepción, Validación FormRequest, Respuestas)"]
     
     Controllers --> Services["app/Services\n(Reglas de Negocio, Transacciones, Orquestación)"]
@@ -158,7 +158,7 @@ Laravel Reverb proporciona comunicación bidireccional instantánea sin necesida
 | **`REVERB_APP_SECRET`** | `app-secret` | Secreto del servidor Reverb para autorizaciones. |
 | **`REVERB_HOST`** / **`PORT`** | `localhost` / `8080` | Host y puerto donde escucha el servidor de WebSockets. |
 | **`REVERB_SCHEME`** | `http` / `https` | Protocolo de transporte de WebSockets. |
-| **`OSRM_URL`** | `http://router.project-osrm.org/route/v1/driving/` | Endpoint base del servicio OSRM para cálculo de rutas. |
+| **`OSRM_URL`** | `http://127.0.0.1:5000/route/v1/driving/` | Endpoint base del servicio OSRM para cálculo de rutas. |
 | **`CAMPUS_GEOFENCE_ENABLED`**| `true` / `false` | Activa o suspende la validación de geocerca del campus. |
 | **`CAMPUS_CENTER_LAT`** | `-0.9525` | Latitud del centro geográfico del campus. |
 | **`CAMPUS_CENTER_LNG`** | `-80.7450` | Longitud del centro geográfico del campus. |
@@ -176,6 +176,7 @@ El proyecto incluye un entorno Docker preconfigurado que levanta el stack comple
 # - db: PostgreSQL 15 Alpine en puerto 5432
 # - redis: Redis 7 Alpine en puerto 6379
 # - reverb: Laravel Reverb Server en puerto 8080
+# - osrm: motor de rutas en puerto 5000 (osrm-prepare genera el grafo la primera vez)
 ```
 
 Para iniciar todos los servicios:
@@ -187,6 +188,14 @@ Para aplicar migraciones dentro del contenedor:
 ```bash
 docker compose exec app php artisan migrate --seed
 ```
+
+---
+
+### OSRM
+
+El mapa de Manta está en `osrm/manta.osm.pbf`. El primer arranque genera el grafo en el volumen `osrmdata`; los siguientes lo reutilizan. Para levantar solo el motor de rutas: `docker compose up -d osrm`. Si cambia el mapa, hay que regenerar: `docker compose down` y `docker volume rm <proyecto>_osrmdata`.
+
+Datos del mapa © colaboradores de [OpenStreetMap](https://www.openstreetmap.org/copyright), bajo licencia ODbL.
 
 ---
 

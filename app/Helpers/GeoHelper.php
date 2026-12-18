@@ -44,7 +44,7 @@ class GeoHelper
         $destinationLongitude
     ): bool {
         try {
-            $osrmUrl = config('services.osrm.url', 'http://router.project-osrm.org/route/v1/driving/');
+            $osrmUrl = config('services.osrm.url');
 
             // 1. Ruta Directa (Conductor -> Destino Final)
             $directUrl = $osrmUrl . "{$driverLongitude},{$driverLatitude};{$destinationLongitude},{$destinationLatitude}?overview=false";

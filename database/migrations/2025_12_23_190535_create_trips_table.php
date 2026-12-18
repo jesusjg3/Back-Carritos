@@ -12,6 +12,8 @@ return new class extends Migration {
             $table->id();
             // Restrict instead of cascade: deleting a driver or a state must never wipe trip history.
             $table->foreignId('driver_id')->nullable()->constrained('users')->restrictOnDelete();
+            // Kept on the trip because the driver's assignment can change vehicles later.
+            $table->foreignId('vehicle_id')->nullable()->constrained('vehicles')->nullOnDelete();
             $table->foreignId('state_id')->constrained('states')->restrictOnDelete();
             $table->decimal('origin_lat', 10, 8);
             $table->decimal('origin_lng', 11, 8);
@@ -31,6 +33,7 @@ return new class extends Migration {
             
             $table->index('state_id');
             $table->index('driver_id');
+            $table->index('vehicle_id');
             $table->index(['driver_id', 'state_id']);
             $table->index('created_at');
         });

@@ -5,7 +5,6 @@ use App\Http\Controllers\RolController;
 use App\Http\Controllers\StateController;
 use App\Http\Controllers\DestinationController;
 use App\Http\Controllers\TripController;
-use App\Http\Controllers\TripPositionController;
 use App\Http\Controllers\TripRatingController;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\UserController;
@@ -143,7 +142,6 @@ Route::middleware('auth:api')->group(function () {
             Route::post('/trips/{tripId}/cancel-passenger/{passengerId}', [TripController::class, 'cancelPassenger']);
             Route::post('/trips/{tripId}/reject-passenger/{passengerId}', [TripController::class, 'rejectPassenger']);
             Route::post('/trips/{id}/finish', [TripController::class, 'finish']);
-            Route::post('/trips/{id}/position', [TripPositionController::class, 'store']);
         });
 
         Route::middleware('role:pasajero,conductor')->group(function () {

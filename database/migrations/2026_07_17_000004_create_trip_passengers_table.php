@@ -19,6 +19,7 @@ return new class extends Migration {
             
             $table->enum('status', ['requested', 'accepted', 'boarded', 'dropped_off', 'cancelled'])
                   ->default('requested');
+            $table->timestamp('boarded_at')->nullable();
             
             $table->timestamps();
             $table->softDeletes();

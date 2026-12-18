@@ -17,12 +17,14 @@ class PassengerCancelledTrip implements ShouldBroadcastNow
     public $trip;
     public $passengerId;
     public $reason;
+    public $notifyPassenger;
 
-    public function __construct(Trip $trip, int $passengerId, ?string $reason = null)
+    public function __construct(Trip $trip, int $passengerId, ?string $reason = null, bool $notifyPassenger = true)
     {
         $this->trip = $trip;
         $this->passengerId = $passengerId;
         $this->reason = $reason;
+        $this->notifyPassenger = $notifyPassenger;
     }
 
     public function broadcastWith()
@@ -41,10 +43,13 @@ class PassengerCancelledTrip implements ShouldBroadcastNow
 
     public function broadcastOn()
     {
-        return [
-            new PrivateChannel('driver.' . $this->trip->driver_id),
-            new PrivateChannel('passenger.' . $this->passengerId)
-        ];
+        $channels = [new PrivateChannel('driver.' . $this->trip->driver_id)];
+        // The passenger's app reads this event as "the driver removed you", so a self-cancel must not reach it.
+        if ($this->notifyPassenger) {
+            $channels[] = new PrivateChannel('passenger.' . $this->passengerId);
+        }
+
+        return $channels;
     }
 
     public function broadcastAs()

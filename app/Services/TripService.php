@@ -77,6 +77,12 @@ class TripService
                 'updated_at' => $trip->updated_at,
                 'state' => $trip->state ? ['state_name' => $trip->state->state_name] : null,
                 'driver' => $trip->driver ? ['name' => $trip->driver->name] : null,
+                'vehicle' => $trip->vehicle
+                    ? ['plate' => $trip->vehicle->plate, 'brand' => $trip->vehicle->brand, 'model' => $trip->vehicle->model]
+                    : null,
+                'accepted_at' => $trip->accepted_at,
+                'started_at' => $trip->started_at,
+                'finished_at' => $trip->finished_at,
                 'passengers' => $trip->passengers->map(function ($passengerItem) {
                     return [
                         'id' => $passengerItem->id,
@@ -110,6 +116,8 @@ class TripService
         if ($this->tripRepo->getCurrentActiveTripForUser($user->id)) {
             throw new DomainException('Ya tienes un viaje activo.', DomainException::CONFLICT);
         }
+
+        $data['distance'] = $this->calculateTripDistanceKm($data);
 
         // La evaluación de desvío con OSRM hace una llamada HTTP externa: se ejecuta FUERA de la
         // transacción para no retener la conexión de PostgreSQL ante latencia o fallos de red.
@@ -227,6 +235,17 @@ class TripService
         }
     }
 
+    // Reports use this value, so it is never taken from the client.
+    private function calculateTripDistanceKm(array $data): float
+    {
+        return round(GeoHelper::calculateDistanceKm(
+            (float) $data['origin_lat'],
+            (float) $data['origin_lng'],
+            (float) $data['destination_lat'],
+            (float) $data['destination_lng']
+        ), 2);
+    }
+
     public function acceptTripById(int $tripId, User $driver, ?int $passengerId = null)
     {
         return DB::transaction(function () use ($tripId, $driver, $passengerId) {
@@ -248,6 +267,7 @@ class TripService
             if ($trip->driver_id === null) {
                 $this->tripRepo->update($trip, [
                     'driver_id' => $driver->id,
+                    'vehicle_id' => $driverVehicleId,
                     'state_id' => State::ACCEPTED,
                     'accepted_at' => now(),
                 ]);
@@ -490,12 +510,12 @@ class TripService
      *
      * @return bool true when the trip itself was cancelled
      */
-    private function removePassenger(Trip $trip, int $passengerId, ?string $retryReason = null): bool
+    private function removePassenger(Trip $trip, int $passengerId, ?string $retryReason = null, bool $cancelledByPassenger = false): bool
     {
         $this->tripRepo->updatePassengerStatus($trip->id, $passengerId, TripPassenger::STATUS_CANCELLED);
 
         if ($trip->driver_id) {
-            broadcast(new PassengerCancelledTrip($trip, $passengerId, $retryReason));
+            broadcast(new PassengerCancelledTrip($trip, $passengerId, $retryReason, !$cancelledByPassenger));
         }
 
         if ($this->tripRepo->getActivePassengersCount($trip->id) > 0) {
@@ -582,7 +602,7 @@ class TripService
             throw new DomainException('No perteneces a un viaje activo con este identificador.', DomainException::FORBIDDEN);
         }
 
-        $tripWasCancelled = $this->removePassenger($trip, $user->id);
+        $tripWasCancelled = $this->removePassenger($trip, $user->id, cancelledByPassenger: true);
 
         if ($trip->driver_id) {
             SendPushNotificationJob::dispatch(
@@ -672,7 +692,7 @@ class TripService
                 'rating_count' => $trip->driver->ratingProfile->rating_count ?? 0,
                 'latitude' => $driverLocation['latitude'] ?? null,
                 'longitude' => $driverLocation['longitude'] ?? null,
-                'last_update' => $driverLocation['last_update'] ?? null,
+                'last_update' => $driverLocation['updated_at'] ?? null,
                 'location' => $driverLocation,
             ] : null,
         ];

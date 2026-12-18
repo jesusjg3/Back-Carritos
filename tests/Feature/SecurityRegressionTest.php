@@ -148,7 +148,6 @@ class SecurityRegressionTest extends TestCase
         };
 
         $this->assertContains('role:conductor', $routeMiddleware('api/trips/{id}/start', 'POST'));
-        $this->assertContains('role:conductor', $routeMiddleware('api/trips/{id}/position', 'POST'));
         $this->assertContains('role:pasajero,conductor', $routeMiddleware('api/trips/{id}/cancel', 'DELETE'));
         $this->assertContains('role:pasajero', $routeMiddleware('api/drivers/nearby', 'GET'));
         $this->assertContains('role:admin', $routeMiddleware('api/users/drivers', 'GET'));
